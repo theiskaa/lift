@@ -53,7 +53,7 @@ pub(crate) fn reader(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(5))?;
     ensure!(
-        matches!(version(&db)?, 1 | 2),
+        matches!(version(&db)?, 1..=3),
         "unsupported or incomplete history database: {}",
         path.display()
     );
@@ -78,14 +78,18 @@ pub(crate) fn writer(path: &Path) -> Result<Connection> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match version(&tx)? {
+    let current = version(&tx)?;
+    match current {
         0 => {
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(crate::checks::SCHEMA)?;
         }
         1 => tx.execute_batch(crate::checks::SCHEMA)?,
-        2 => {}
+        2 | 3 => {}
         other => anyhow::bail!("unsupported history schema {other}"),
+    }
+    if current < 3 {
+        tx.execute_batch(crate::library::SCHEMA)?;
     }
     tx.commit()?;
     Ok(db)
@@ -104,8 +108,20 @@ fn read_receipt(row: &Row<'_>) -> rusqlite::Result<Receipt> {
     })
 }
 
+fn storage_id(db: &Connection, p: &Project) -> Result<String> {
+    let owner: Option<String> = db
+        .query_row(
+            "SELECT id FROM projects WHERE team=?1 AND bundle=?2",
+            params![p.team()?, p.apple.bundle],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(owner.unwrap_or(crate::library::canonical_id(db, &p.id.to_string())?))
+}
+
 pub(crate) fn validate_project(tx: &Connection, p: &Project) -> Result<()> {
-    let id = p.id.to_string();
+    crate::library::validate_identity(tx, p)?;
+    let id = crate::library::canonical_id(tx, &p.id.to_string())?;
     let team = p.team()?;
     if let Some((stored_team, stored_bundle)) = tx
         .query_row("SELECT team,bundle FROM projects WHERE id=?1", [&id], |r| {
@@ -127,7 +143,7 @@ pub(crate) fn validate_project(tx: &Connection, p: &Project) -> Result<()> {
         .optional()?
     {
         ensure!(
-            owner == id,
+            crate::library::canonical_id(tx, &owner)? == id,
             "{team}/{} already belongs to project {owner}",
             p.apple.bundle
         );
@@ -136,7 +152,7 @@ pub(crate) fn validate_project(tx: &Connection, p: &Project) -> Result<()> {
 }
 
 pub(crate) fn save_project(tx: &Connection, p: &Project) -> Result<()> {
-    let id = p.id.to_string();
+    let id = storage_id(tx, p)?;
     let team = p.team()?;
     tx.execute(
         "INSERT INTO projects(id,name,team,bundle) VALUES (?1,?2,?3,?4)
@@ -147,7 +163,6 @@ pub(crate) fn save_project(tx: &Connection, p: &Project) -> Result<()> {
 }
 
 pub fn import(path: &Path, p: &Project, records: &[Receipt], apply: bool) -> Result<ImportSummary> {
-    let id = p.id.to_string();
     let mut db = if apply { writer(path)? } else { reader(path)? };
     let tx = db.transaction_with_behavior(if apply {
         TransactionBehavior::Immediate
@@ -155,6 +170,7 @@ pub fn import(path: &Path, p: &Project, records: &[Receipt], apply: bool) -> Res
         TransactionBehavior::Deferred
     })?;
     validate_project(&tx, p)?;
+    let id = storage_id(&tx, p)?;
     let existing = tx
         .prepare(&format!(
             "SELECT {RECEIPT_FIELDS} FROM uploads u WHERE project=?1"
@@ -219,16 +235,24 @@ pub struct Run {
 }
 
 pub fn runs(path: &Path, project: Option<&Project>) -> Result<Vec<Run>> {
+    runs_by_id(path, project.map(|p| p.id))
+}
+
+pub fn runs_by_id(path: &Path, project: Option<uuid::Uuid>) -> Result<Vec<Run>> {
     let db = reader(path).with_context(|| format!("open history {}", path.display()))?;
+    let group = crate::library::filter_column(&db, "p.id")?;
+    let selected = project
+        .map(|id| crate::library::canonical_id(&db, &id.to_string()))
+        .transpose()?;
     let sql = format!(
         "SELECT {RECEIPT_FIELDS},u.id,p.id,p.name,p.team,p.bundle
          FROM uploads u JOIN projects p ON u.project=p.id
-         WHERE (?1 IS NULL OR p.id=?1) ORDER BY u.uploaded DESC,u.id DESC"
+         WHERE (?1 IS NULL OR {group}=?1) ORDER BY u.uploaded DESC,u.id DESC"
     );
     let mut query = db.prepare(&sql)?;
     let mut sources =
         db.prepare("SELECT path,line FROM sources WHERE upload=?1 ORDER BY path,line")?;
-    let rows = query.query_map([project.map(|p| p.id.to_string())], |row| {
+    let rows = query.query_map([selected], |row| {
         let receipt = read_receipt(row)?;
         let ipa_present = receipt
             .ipa

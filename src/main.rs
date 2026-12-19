@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use lift::{
-    archive, checks, history,
+    archive, checks, codemagic, history, library, onboarding,
     project::{Project, manifest_path},
     store,
 };
@@ -17,7 +17,7 @@ use serde::Serialize;
 #[derive(Parser)]
 #[command(version, about = "Build and inspect iOS release archives on this Mac")]
 struct Cli {
-    /// Project directory or lift.toml (defaults to the nearest ancestor manifest).
+    /// Project directory, lift.toml, or saved project ID.
     #[arg(long, global = true, value_name = "PATH")]
     project: Option<PathBuf>,
     /// Emit JSON. Piped command output also defaults to JSON.
@@ -29,6 +29,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Show saved projects and discover manifests in their folders.
+    Projects {
+        #[command(subcommand)]
+        action: Option<ProjectAction>,
+    },
+    /// Detect an iOS target and preview its manifest.
+    Init {
+        #[command(flatten)]
+        options: onboarding::Options,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Check local prerequisites without running release hooks.
+    Doctor {
+        #[arg(long)]
+        checkout: Option<PathBuf>,
+    },
     /// Inspect the archived app, embedded iOS extensions and matching debug symbols.
     Inspect { archive: PathBuf },
     /// Build an iOS archive and stop after inspection.
@@ -70,6 +87,8 @@ enum Action {
 
 #[derive(Subcommand)]
 enum Source {
+    /// Translate one local or historical Codemagic workflow.
+    Codemagic(Box<codemagic::ImportOptions>),
     /// Read legacy upload receipts by their TSV header.
     History {
         file: PathBuf,
@@ -79,6 +98,53 @@ enum Source {
     },
 }
 
+#[derive(Subcommand)]
+enum ProjectAction {
+    /// Save this directory and scan it for projects.
+    Add { root: PathBuf },
+    /// Refresh the saved roots, including nested checkouts.
+    Scan,
+    /// Reconnect a saved project to its manifest.
+    Locate { id: uuid::Uuid, path: PathBuf },
+    /// Preview a registry merge of two IDs for one Apple destination.
+    Merge {
+        old: uuid::Uuid,
+        #[arg(long)]
+        into: uuid::Uuid,
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+fn show_library(json: bool, root: Option<&std::path::Path>) -> Result<()> {
+    let lib = library::scan(root)?;
+    output(json, &lib, |out| {
+        if lib.projects.is_empty() {
+            writeln!(
+                out,
+                "No saved projects. Add a folder with lift projects add PATH."
+            )?;
+        }
+        for p in &lib.projects {
+            writeln!(out, "{}  {}  {}", p.id, p.name, p.bundle)?;
+            for c in &p.checkouts {
+                writeln!(
+                    out,
+                    "  {}{}",
+                    c.path.display(),
+                    if c.available { "" } else { " (unavailable)" }
+                )?;
+            }
+        }
+        for path in &lib.codemagic {
+            writeln!(out, "Codemagic  {}", path.display())?;
+        }
+        for msg in &lib.issues {
+            writeln!(out, "{msg}")?;
+        }
+        Ok(())
+    })
+}
 fn output<T: Serialize>(
     json: bool,
     value: &T,
@@ -111,17 +177,149 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
         }
         return Ok(());
     }
-    let path = manifest_path(cli.project.as_deref(), &env::current_dir()?);
-    let load_project = || path.as_deref().map(Project::load).transpose();
+    let cwd = env::current_dir()?;
+    let id = cli
+        .project
+        .as_deref()
+        .filter(|p| !p.exists())
+        .and_then(|p| p.to_str()?.parse::<uuid::Uuid>().ok());
+    let selection = || -> Result<Option<PathBuf>> {
+        if let Some(id) = id {
+            return Ok(Some(library::resolve(id, &cwd)?));
+        }
+        Ok(manifest_path(cli.project.as_deref(), &cwd))
+    };
+    let root = || -> Result<PathBuf> {
+        if let Some(id) = id {
+            return Ok(library::resolve(id, &cwd)?
+                .parent()
+                .context("manifest has no directory")?
+                .into());
+        }
+        let p = cli.project.as_deref().unwrap_or(&cwd);
+        let p = if p.file_name().is_some_and(|n| n == "lift.toml") {
+            p.parent().unwrap_or(&cwd)
+        } else {
+            p
+        };
+        let p = p.canonicalize()?;
+        anyhow::ensure!(p.is_dir(), "choose a project directory");
+        Ok(p)
+    };
+    let load_project = || selection()?.as_deref().map(Project::load).transpose();
     match action {
         Action::Worker { .. } => unreachable!(),
+        Action::Projects { action } => match action {
+            None | Some(ProjectAction::Scan) => show_library(json, None),
+            Some(ProjectAction::Add { root }) => show_library(json, Some(&root)),
+            Some(ProjectAction::Locate { id, path }) => {
+                let p = library::locate(id, &path)?;
+                output(json, &p, |out| {
+                    writeln!(out, "Located {id} at {}", p.display())
+                })
+            }
+            Some(ProjectAction::Merge { old, into, apply }) => {
+                let r = library::merge(old, into, apply)?;
+                output(json, &r, |out| {
+                    writeln!(
+                        out,
+                        "{} {} into {} · {}",
+                        if apply { "Merged" } else { "Preview" },
+                        r.from,
+                        r.into,
+                        r.destination
+                    )?;
+                    writeln!(out, "{} checks, {} uploads", r.checks, r.uploads)?;
+                    for p in &r.checkouts {
+                        writeln!(out, "  {}", p.display())?;
+                    }
+                    Ok(())
+                })
+            }
+        },
+        Action::Init { options, apply } => {
+            let r = onboarding::init(&root()?, &options, apply)?;
+            output(json, &r, |out| {
+                writeln!(
+                    out,
+                    "{} {}\n{}",
+                    if apply { "Created" } else { "Preview" },
+                    r.path.display(),
+                    r.manifest
+                )
+            })
+        }
+        Action::Doctor { checkout } => {
+            let manifest = selection()?
+                .context("no lift.toml; use lift init or lift import codemagic")?
+                .canonicalize()?;
+            let checkout = checkout
+                .unwrap_or_else(|| manifest.parent().unwrap().into())
+                .canonicalize()?;
+            let d = onboarding::doctor(&manifest, &checkout)?;
+            output(json, &d, |out| {
+                writeln!(out, "{}", d.project)?;
+                for f in &d.findings {
+                    writeln!(
+                        out,
+                        "  {:<5} {:<10} {}",
+                        if f.ok { "ok" } else { "needs" },
+                        f.phase,
+                        f.detail
+                    )?;
+                }
+                Ok(())
+            })?;
+            anyhow::ensure!(d.ready, "local setup needs attention");
+            Ok(())
+        }
+        Action::Import {
+            source: Source::Codemagic(options),
+        } => {
+            let r = codemagic::import(&root()?, &options)?;
+            output(json, &r, |out| {
+                writeln!(
+                    out,
+                    "{} {} from {}",
+                    if r.unchanged {
+                        "Unchanged"
+                    } else if r.applied {
+                        "Applied"
+                    } else {
+                        "Preview"
+                    },
+                    r.workflow,
+                    r.source
+                )?;
+                for i in &r.items {
+                    writeln!(out, "  {}  {}  {}", i.location, i.disposition, i.detail)?;
+                }
+                for k in &r.changes {
+                    writeln!(out, "  Set {k}")?;
+                }
+                for c in &r.conflicts {
+                    writeln!(
+                        out,
+                        "  Conflict {}  local {:?}  proposed {:?}",
+                        c.field, c.local, c.proposed
+                    )?;
+                }
+                Ok(())
+            })?;
+            anyhow::ensure!(
+                !options.apply || r.conflicts.is_empty(),
+                "resolve import conflicts before applying"
+            );
+            Ok(())
+        }
         Action::Testflight {
             checkout,
             detach,
             request_id,
             ..
         } => {
-            let manifest = path.context("testflight requires a lift.toml; pass --project PATH")?;
+            let manifest =
+                selection()?.context("testflight requires a lift.toml; pass --project PATH")?;
             let manifest = manifest.canonicalize()?;
             let root = checkout.unwrap_or_else(|| manifest.parent().unwrap().into());
             let id = checks::launch(
@@ -204,7 +402,13 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
                 )
             })
         }
-        Action::Runs => list_runs(json, load_project()?.as_ref()),
+        Action::Runs => list_runs(
+            json,
+            match id {
+                Some(id) => Some(id),
+                None => load_project()?.map(|p| p.id),
+            },
+        ),
     }
 }
 
@@ -222,12 +426,16 @@ impl ListedRun {
         }
     }
 }
-fn list_runs(json: bool, project: Option<&Project>) -> Result<()> {
-    let mut runs: Vec<_> = store::runs(&store::db_path()?, project)?
+fn list_runs(json: bool, project: Option<uuid::Uuid>) -> Result<()> {
+    let mut runs: Vec<_> = store::runs_by_id(&store::db_path()?, project)?
         .into_iter()
         .map(ListedRun::History)
         .collect();
-    runs.extend(checks::list(project)?.into_iter().map(ListedRun::Check));
+    runs.extend(
+        checks::list_by_id(project)?
+            .into_iter()
+            .map(ListedRun::Check),
+    );
     runs.sort_by(|a, b| b.date().cmp(a.date()));
     output(json, &runs, |out| {
         if runs.is_empty() {

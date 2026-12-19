@@ -2,7 +2,7 @@ mod pipeline;
 mod seal;
 mod state;
 
-pub use state::{Check, list, status, verify};
+pub use state::{Check, list, list_by_id, status, verify};
 
 use std::{
     env,

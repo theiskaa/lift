@@ -18,6 +18,13 @@ pub struct Project {
     pub inspect: InspectRules,
     pub build: Option<Build>,
     pub release: Option<Release>,
+    pub migration: Option<Migration>,
+}
+
+#[derive(Deserialize)]
+pub struct Migration {
+    #[serde(default)]
+    pub review: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +95,7 @@ pub struct Build {
     pub number: NumberPolicy,
     #[serde(default)]
     pub flutter: bool,
+    pub flutter_version: Option<String>,
     #[serde(default)]
     pub dart_defines: Vec<String>,
     pub provisioning: Option<Provisioning>,

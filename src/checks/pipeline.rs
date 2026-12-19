@@ -400,6 +400,10 @@ fn prepare_flutter(
 }
 
 pub(super) fn run(w: &Worker, p: &Project, config: &str) -> Result<String> {
+    ensure!(
+        p.migration.as_ref().is_none_or(|m| m.review.is_empty()),
+        "resolve migration.review in lift.toml before checking this workflow; run lift doctor"
+    );
     let b = p.build.as_ref().context("missing [build] in lift.toml")?;
     let release = p
         .release
@@ -432,6 +436,22 @@ pub(super) fn run(w: &Worker, p: &Project, config: &str) -> Result<String> {
     )?;
     w.event("preflight", &toolchain.replace('\n', " · "))?;
     let version = if b.flutter {
+        let flutter = capture(
+            w.command(root, "flutter").args(["--version", "--machine"]),
+            "read Flutter version",
+        )?;
+        let tool: serde_json::Value =
+            serde_json::from_str(&flutter).context("invalid Flutter version response")?;
+        let installed = tool["frameworkVersion"]
+            .as_str()
+            .context("Flutter version missing")?;
+        if let Some(pin) = &b.flutter_version {
+            ensure!(
+                pin == installed,
+                "Flutter {pin} required by manifest, found {installed}"
+            );
+        }
+        w.event("preflight", &format!("Flutter {installed}"))?;
         flutter_version(root)?
     } else {
         settings(w, root, b, p)?
@@ -498,16 +518,6 @@ pub(super) fn run(w: &Worker, p: &Project, config: &str) -> Result<String> {
         for name in &b.dart_defines {
             value(&values, name)?;
         }
-        let flutter = capture(
-            w.command(root, "flutter").args(["--version", "--machine"]),
-            "read Flutter version",
-        )?;
-        let tool: serde_json::Value =
-            serde_json::from_str(&flutter).context("invalid Flutter version response")?;
-        let installed = tool["frameworkVersion"]
-            .as_str()
-            .context("Flutter version missing")?;
-        w.event("preflight", &format!("Flutter {installed}"))?;
         success(
             w.command(root, "git")
                 .args(["clone", "--quiet", "--no-checkout", "--local"])

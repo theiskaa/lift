@@ -138,7 +138,7 @@ pub(super) fn recover_checkout(w: &Worker) -> Result<()> {
 
 pub fn status(id: Uuid) -> Result<Check> {
     let db = store::reader(&store::db_path()?)?;
-    ensure!(store::version(&db)? == 2, "unknown check run");
+    ensure!(store::version(&db)? >= 2, "unknown check run");
     let mut run = db
         .query_row(
             &format!("SELECT {FIELDS} FROM checks WHERE id=?1"),
@@ -163,6 +163,10 @@ pub fn status(id: Uuid) -> Result<Check> {
     Ok(run)
 }
 pub fn list(project: Option<&Project>) -> Result<Vec<Check>> {
+    list_by_id(project.map(|p| p.id))
+}
+
+pub fn list_by_id(project: Option<uuid::Uuid>) -> Result<Vec<Check>> {
     let path = store::db_path()?;
     if !path.try_exists()? {
         return Ok(vec![]);
@@ -171,12 +175,16 @@ pub fn list(project: Option<&Project>) -> Result<Vec<Check>> {
     if store::version(&db)? < 2 {
         return Ok(vec![]);
     }
+    let group = crate::library::filter_column(&db, "project_id")?;
+    let selected = project
+        .map(|id| crate::library::canonical_id(&db, &id.to_string()))
+        .transpose()?;
     let mut query = db.prepare(&format!(
-        "SELECT {FIELDS} FROM checks WHERE ?1 IS NULL OR project_id=?1
+        "SELECT {FIELDS} FROM checks WHERE ?1 IS NULL OR {group}=?1
          ORDER BY started DESC,rowid DESC"
     ))?;
     let mut runs: Vec<Check> = query
-        .query_map([project.map(|p| p.id.to_string())], read)?
+        .query_map([selected], read)?
         .collect::<rusqlite::Result<_>>()?;
     drop(query);
     for run in &mut runs {

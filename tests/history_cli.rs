@@ -127,7 +127,7 @@ fn reads_v1_without_a_write_and_upgrades_it_on_the_next_import() {
     l.ok(&["import", "history", "echo.tsv", "--apply"]);
     let path = l.path().join("store/history.sqlite3");
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("DROP TABLE check_events; DROP TABLE checks; PRAGMA user_version=1;")
+    db.execute_batch("DROP TABLE roots; DROP TABLE checkouts; DROP TABLE aliases; DROP TABLE check_events; DROP TABLE checks; PRAGMA user_version=1;")
         .unwrap();
     let run = l.ok(&["runs"])[0].clone();
     let version = || {
@@ -139,6 +139,6 @@ fn reads_v1_without_a_write_and_upgrades_it_on_the_next_import() {
         l.ok(&["import", "history", "echo.tsv", "--apply"])["unchanged"],
         1
     );
-    assert_eq!(version(), 2);
+    assert_eq!(version(), 3);
     assert_eq!(l.ok(&["runs"])[0], run);
 }

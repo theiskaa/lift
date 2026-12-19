@@ -9,6 +9,42 @@ cargo install --path . --locked
 lift --help
 ```
 
+Lift uses release version `0.1.0`. The Git commit identifies a particular revision.
+
+## Set up a project library
+
+```sh
+lift projects add ~/dev/projects
+lift projects
+lift init --project ~/dev/projects/my-app
+lift init --project ~/dev/projects/my-app --apply
+lift doctor --project ~/dev/projects/my-app
+```
+
+Choose a root once. Each `lift projects` or `lift projects scan` refreshes its saved roots, groups checkouts by the ID in `lift.toml`, and lists Codemagic files available to import. Scans support nested apps, skip hidden directories and build caches, and leave directory symlinks alone. Put an empty `.liftignore` in a directory to skip its subtree. Unmounted checkouts remain in the library. Use `lift projects locate ID PATH` to reconnect one after a move.
+
+`init` previews a manifest using the Xcode project, shared archive schemes and Release settings. Use `--container` and `--scheme` when a repo contains multiple apps. Supply `--team` or `--bundle` if an xcconfig supplies those values dynamically. `--apply` creates the manifest and registers the checkout. Set the gate for your app and commit the manifest. `doctor` reports the local tools, scripts, version pin, signing references and checkout conditions that need attention. For a separately stored manifest, supply `--checkout PATH` to doctor.
+
+Use `--project ID` to select a saved project. With multiple available checkouts, run inside one or choose its path. History is available by ID while the source folder is offline. To combine two IDs for the same Apple team and app, preview `lift projects merge OLD --into ID`, then repeat with `--apply`. Both IDs continue to find the original run and upload records.
+
+## Import a Codemagic workflow
+
+```sh
+lift import codemagic --workflow ios-testflight
+lift import codemagic --workflow ios-testflight --apply
+lift doctor
+```
+
+The preview reads the selected workflow from disk. Add `--ref REF` to read a historical Git revision. For example, from the Lift repository:
+
+```sh
+lift import codemagic --project ../opentranscribe --ref 292fadd --workflow ios-testflight
+```
+
+The report identifies the source settings and script positions it translated and lists local setup and review items. The importer keeps exact Flutter pins and recognized repo commands. Original shell, cloud credentials, triggers and publishing settings stay in the source YAML. Resolve each item under `migration.review` in the resulting manifest before running a release check. For a project configured entirely through the Codemagic Workflow Editor, use `lift init` and supply the local scripts.
+
+`--apply` writes the manifest and its import baseline together. Reimporting identical YAML preserves local edits. When upstream settings change, Lift compares the prior proposal, your manifest, and the new proposal. Conflicting fields appear in the preview. Choose `--keep-local FIELD` or `--take-import FIELD` for each conflict and apply again. Automation can supply `--expect-source HASH --expect-target HASH` from the JSON preview to require the same inputs.
+
 ## Check a TestFlight build
 
 From a clean checkout containing a committed `lift.toml`:
@@ -71,4 +107,4 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The [implementation plan](PLAN.md) covers project discovery, the Codemagic importer, distribution and the TUI. The [interactive dashboard design](design/index.html) uses simulated runs.
+The [implementation plan](PLAN.md) covers the TUI, dashboard integration and distribution. The [interactive dashboard design](design/index.html) uses simulated runs.

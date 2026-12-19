@@ -289,3 +289,47 @@ fn missing_project_gate_names_the_required_file() {
     fs::write(f.repo.join("lift.toml"), "invalid project config!").unwrap();
     assert_eq!(json(f.cli(&f.repo, &["status", &id]))["id"], id);
 }
+
+#[test]
+fn migration_review_and_flutter_pin_stop_before_any_reservation() {
+    let fixture = Fixture::new("remote-next");
+    let manifest = fixture.repo.join("lift.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{original}\n[migration]\nreview=['Configure signing']\n"),
+    )
+    .unwrap();
+    git(&fixture.repo, &["commit", "-qam", "pending import review"]);
+    let id = fixture.launch(&fixture.repo, &[]);
+    let r = fixture.finish(&id);
+    assert!(r["error"].as_str().unwrap().contains("migration.review"));
+    assert!(r["build"].is_null());
+
+    fs::write(
+        &manifest,
+        original.replace("[build]", "[build]\nflutter=true\nflutter_version='3.50.0'"),
+    )
+    .unwrap();
+    git(
+        &fixture.repo,
+        &["commit", "-qam", "reviewed pinned workflow"],
+    );
+    let flutter = fixture.temp.path().join("bin/flutter");
+    fs::write(
+        &flutter,
+        "#!/bin/sh\necho '{\"frameworkVersion\":\"3.51.0\"}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&flutter, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = fixture.launch(&fixture.repo, &[]);
+    let r = fixture.finish(&id);
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("Flutter 3.50.0 required")
+    );
+    assert!(r["build"].is_null());
+    assert!(!fixture.repo.join(".signals/worker").exists());
+}
