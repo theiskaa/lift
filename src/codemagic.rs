@@ -421,12 +421,9 @@ pub struct ImportOptions {
     pub project: Options,
 }
 
-pub fn import(root: &Path, options: &ImportOptions) -> Result<Report> {
-    let _lock = onboarding::lock_for_apply(root, options.apply)?;
-    let src = source(root, options.reference.as_deref())?;
-    let digest = hash(&src.data);
-    let mut yaml: Yaml = serde_yaml_ng::from_slice(&src.data)
-        .map_err(|_| anyhow::anyhow!("invalid Codemagic YAML"))?;
+fn workflow_document(data: &[u8]) -> Result<(Yaml, Vec<String>)> {
+    let mut yaml: Yaml =
+        serde_yaml_ng::from_slice(data).map_err(|_| anyhow::anyhow!("invalid Codemagic YAML"))?;
     yaml.apply_merge().context("resolve YAML merges")?;
     let workflows = yaml
         .get("workflows")
@@ -440,6 +437,20 @@ pub fn import(root: &Path, options: &ImportOptions) -> Result<Report> {
                 .context("invalid workflow name")
         })
         .collect::<Result<_>>()?;
+    Ok((yaml, names))
+}
+
+pub fn workflow_names(root: &Path) -> Result<Vec<String>> {
+    let src = source(root, None)?;
+    Ok(workflow_document(&src.data)?.1)
+}
+
+pub fn import(root: &Path, options: &ImportOptions) -> Result<Report> {
+    let _lock = onboarding::lock_for_apply(root, options.apply)?;
+    let src = source(root, options.reference.as_deref())?;
+    let digest = hash(&src.data);
+    let (yaml, names) = workflow_document(&src.data)?;
+    let workflows = &yaml["workflows"];
     let wf = options
         .workflow
         .as_deref()

@@ -1,6 +1,19 @@
 # Lift
 
-Lift runs an iOS release on a Mac. A maintainer checks one commit, inspects its archive, and can later ship that archive to TestFlight. The command line, TUI, and local web dashboard control the same run. This document proposes the implementation. The [dashboard prototype](design/index.html) uses sample data and runs directly in a browser.
+Lift builds and checks iOS release archives on a Mac. The CLI and TUI share a run history and control the same detached worker. This plan tracks the remaining work to ship checked archives to Apple and control runs from a local web dashboard. The [dashboard prototype](design/index.html) uses sample data and runs directly in a browser.
+
+## Implementation status
+
+| Milestone | Working today | Remaining |
+|---|---|---|
+| 1 · Inspect and inventory | Archive inspection, SQLite history, idempotent receipt imports, project and run listings | |
+| 2 · Check a release | Detached native and Flutter checks, persistent phase events, sealed archives, verification and recovery. Local acceptance recorded Echo build 2378 and OpenTranscribe build 37 as checked. | A portable tracked gate for a fresh Echo checkout remains an app-level decision. |
+| 3 · Find and migrate | Saved folders, scan on launch or request, nested manifests, worktree grouping, locate and explicit merge, init/doctor, Codemagic preview/apply and three-way configuration merge | Continuous filesystem watching |
+| 4 · Control runs | CLI and Ratatui workspace share checks and receipts. Launch, inspect events, detach, reconnect, request cancellation and verify a seal. The TUI also previews discovered Codemagic workflows. | Rust-hosted localhost dashboard, open/focus/close lifecycle, web event replay, and browsable sanitized step logs. The HTML design uses sample data. |
+| 5 · Deliver TestFlight | Historical upload receipts can be inspected. | IPA export and validation, upload from a checked archive, receipt reconciliation and Apple processing state |
+| 6 · Promote and distribute | Install from the source checkout with Cargo. | App Store promotion, release packaging, public binaries/Homebrew and clean-Mac acceptance |
+
+Lift’s release version stays at `0.1.0`. Git commits distinguish revisions.
 
 ## Where to start
 
@@ -11,7 +24,7 @@ The first merge is complete when a reopened process can identify both app bundle
 ## From install to first check
 
 - Ship a prebuilt macOS binary through a Homebrew tap and a downloadable release. Publish the supported Mac architectures and test installation outside the developer checkout. A public install from the current private repo requires a public artifact channel. The Rust binary embeds the HTML, CSS and JavaScript and uses the system webview. Users install one executable.
-- Bare `lift` opens or focuses the dashboard in a local graphical terminal. Outside an interactive session it prints help. `lift tui` works over SSH in a TTY. `lift --help` always prints help. A direct release command stays in the terminal. A window opens on demand.
+- Bare `lift` and `lift tui` open the terminal workspace, including over SSH. Outside an interactive session bare `lift` prints help. `lift help` and `lift --help` always print the command reference. The planned `lift ui` opens or focuses the local dashboard. A direct release command stays in the terminal. A window opens on demand.
 - Choose a projects folder once. Show saved projects immediately. Discover manifests in the background. A fresh repo can run `lift init` to confirm a detected scheme and write its own manifest. A Codemagic repo can preview an import instead.
 - `lift doctor` checks the selected app’s gate, manifest, tools, build-number source, signing profile and declared local inputs. Report what is missing, which phase needs it, and how to supply it. Echo’s gate is gitignored today. Either provide a tracked gate with equivalent checks or configure the maintainers’ local copy. A fresh clone reports the missing dependency. OpenTranscribe already tracks its gate and dependency fetcher.
 
@@ -117,7 +130,7 @@ lift    Projects / OpenTranscribe / 36                             Local
  ↑↓ move     enter log     esc back     / filter     ? keys     q close
 ```
 
-Atlas’s CLI and monitor dispatch are the reference for command discovery and programmatic output. Its current bare terminal command prints help. Lift deliberately opens the agreed graphical dashboard on a local interactive Mac. Hedos is the reference for shelf navigation, keyboard hints and state color.
+Atlas’s CLI and monitor dispatch are the reference for command discovery and programmatic output. Its current bare terminal command prints help. Lift opens its TUI in an interactive terminal. The planned dashboard has its own explicit command. Hedos is the reference for shelf navigation, keyboard hints and state color.
 
 ## Codemagic and legacy migration
 

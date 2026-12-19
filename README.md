@@ -6,10 +6,30 @@ Lift builds and checks iOS release archives on your Mac. It keeps each inspected
 
 ```sh
 cargo install --path . --locked
-lift --help
+lift
+lift help
 ```
 
 Lift uses release version `0.1.0`. The Git commit identifies a particular revision.
+
+## Terminal workspace
+
+Run `lift` to open the TUI. `lift tui` opens the same view, including over SSH. `lift help` and `lift --help` print the command reference. Bare `lift` also prints help when input or output is redirected.
+
+Choose a project, press Enter for its runs, then Enter again to see a check’s live phase timeline or an imported upload receipt. Wide terminals show the views side by side. Narrow terminals follow the current selection. A checkout with a manifest opens on its own project. Use `lift --project ID` to open another saved project, including one with only imported receipts.
+
+| Keys | Action |
+|---|---|
+| ↑/↓ or j/k, Enter, Esc | Move, open the selection, go back |
+| / | Filter projects by name, bundle or ID |
+| a, l | Add a projects folder or locate the selected project’s checkout |
+| r, d, i | Refresh discovery, inspect scan results or preview a Codemagic workflow |
+| c | Choose a checkout and confirm a local check |
+| v | Verify the selected checked archive against its recorded seal |
+| x | Request cancellation of the selected running check |
+| ?, q | Show keys or quit the workspace |
+
+Closing the workspace detaches from its worker. Reopen Lift or use `lift status RUN --follow` to reconnect. An explicit `lift cancel RUN` or confirmed **x** asks the worker to stop at its next phase boundary. The current tool can take time to finish. The timeline records both the request and the outcome.
 
 ## Set up a project library
 
@@ -107,4 +127,4 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The [implementation plan](PLAN.md) covers the TUI, dashboard integration and distribution. The [interactive dashboard design](design/index.html) uses simulated runs.
+See the [implementation status and roadmap](PLAN.md#implementation-status) for dashboard integration, delivery and distribution. The [interactive dashboard design](design/index.html) uses simulated runs.

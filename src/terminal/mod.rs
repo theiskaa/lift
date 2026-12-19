@@ -48,7 +48,7 @@ impl Cell {
         }
     }
 }
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
@@ -63,7 +63,7 @@ pub fn path_label(p: &Path) -> String {
 }
 
 // Wrap between words when possible. Paths, identifiers and digests may have no spaces.
-fn wrap(text: &str, limit: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, limit: usize) -> Vec<String> {
     let limit = limit.max(1);
     let mut lines = Vec::new();
     let mut start = 0;
@@ -275,13 +275,21 @@ impl<'a> Screen<'a> {
 pub fn root_help(screen: &mut Screen<'_>, command: &clap::Command) -> io::Result<()> {
     screen.heading("lift", env!("CARGO_PKG_VERSION"))?;
     screen.line("Build and inspect iOS releases on this Mac.", Tone::Plain)?;
+    screen.line(
+        "lift                      Open the terminal workspace.",
+        Tone::Accent,
+    )?;
+    screen.line(
+        "lift help [command]       Show commands and options.",
+        Tone::Plain,
+    )?;
     screen.line("lift <command> [options]", Tone::Accent)?;
     for (section, names) in [
-        ("Workspace", &["projects", "runs"][..]),
+        ("Workspace", &["tui", "projects", "runs"][..]),
         ("Setup", &["init", "import", "doctor"][..]),
         (
             "Releases",
-            &["testflight", "status", "inspect", "verify"][..],
+            &["testflight", "status", "cancel", "inspect", "verify"][..],
         ),
     ] {
         screen.section(section)?;

@@ -23,6 +23,7 @@ fn state(s: &str) -> (&str, Tone) {
         "running" => ("Running", Accent),
         "failed" => ("Failed", Bad),
         "interrupted" => ("Interrupted", Warn),
+        "cancelled" => ("Cancelled", Warn),
         _ => (s, Plain),
     }
 }

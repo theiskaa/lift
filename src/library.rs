@@ -197,17 +197,48 @@ pub(crate) fn install(root: &Path, old: Option<&str>, new: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn snapshot() -> Result<Library> {
+    let db = store::reader(&store::db_path()?)?;
+    Ok(Library {
+        projects: entries(&db)?,
+        roots: root_list(&db)?,
+        ..Default::default()
+    })
+}
+
+/// Register a single selected manifest without adding its parent as a discovery root.
+pub fn remember(manifest: &Path) -> Result<Uuid> {
+    let path = manifest.canonicalize()?;
+    let project = Project::load(&path)?;
+    let mut db = store::writer(&store::db_path()?)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    save(&tx, &path, &project)?;
+    let id = canonical_id(&tx, &project.id.to_string())?.parse()?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Persist the folder before discovery so closing a viewer during its scan is harmless.
+pub fn add_root(folder: &Path) -> Result<()> {
+    let root = folder
+        .canonicalize()
+        .with_context(|| format!("locate {}", folder.display()))?;
+    ensure!(root.is_dir(), "choose a directory to scan");
+    let db = store::writer(&store::db_path()?)?;
+    db.execute(
+        "INSERT OR IGNORE INTO roots VALUES(?1)",
+        [path_text(&root)?],
+    )?;
+    Ok(())
+}
+
 pub fn scan(add: Option<&Path>) -> Result<Library> {
+    if let Some(root) = add {
+        add_root(root)?;
+    }
     let path = store::db_path()?;
     let db = store::reader(&path)?;
-    let mut roots = root_list(&db)?;
-    let extra = add.map(Path::canonicalize).transpose()?;
-    if let Some(r) = &extra {
-        ensure!(r.is_dir(), "choose a directory to scan");
-        roots.push(r.clone());
-    }
-    roots.sort();
-    roots.dedup();
+    let roots = root_list(&db)?;
     if roots.is_empty()
         && (store::version(&db)? < 3
             || !db.query_row("SELECT EXISTS(SELECT 1 FROM checkouts)", [], |r| {
@@ -262,9 +293,6 @@ pub fn scan(add: Option<&Path>) -> Result<Library> {
     drop(db);
     let mut db = store::writer(&path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(r) = extra {
-        tx.execute("INSERT OR IGNORE INTO roots VALUES(?1)", [path_text(&r)?])?;
-    }
     let saved = tx
         .prepare("SELECT path FROM checkouts")?
         .query_map([], |r| r.get::<_, String>(0))?

@@ -10,9 +10,11 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive","wrap_help"] }
 console = "0.16"
+crossterm = "0.29"
 dotenvy = "0.15"
 libc = "0.2"
 plist = "1"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 roxmltree = "0.21"
 rusqlite = "0.37"
 serde = { version = "1", features = ["derive"] }

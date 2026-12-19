@@ -1,4 +1,5 @@
 mod terminal;
+mod tui;
 use std::{
     env,
     io::{self, IsTerminal, Write},
@@ -36,6 +37,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Open the interactive project and release workspace.
+    Tui,
+    /// Ask a running check to stop after its current phase.
+    Cancel {
+        #[arg(value_parser=id_arg)]
+        run: String,
+    },
     /// Browse saved projects and discover checkouts.
     Projects {
         #[command(subcommand)]
@@ -180,10 +188,11 @@ fn output<T: Serialize>(
 }
 
 fn execute(cli: Cli, json: bool) -> Result<()> {
-    let Some(action) = cli.command else {
+    if cli.command.is_none() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         cli_command().print_help()?;
         return Ok(());
-    };
+    }
+    let action = cli.command.unwrap_or(Action::Tui);
     if let Action::Worker {
         id,
         manifest,
@@ -231,6 +240,17 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
     let load_project = || selection()?.as_deref().map(Project::load).transpose();
     match action {
         Action::Worker { .. } => unreachable!(),
+        Action::Tui => {
+            anyhow::ensure!(
+                !cli.json,
+                "the TUI needs terminal output; use lift projects --json for a list"
+            );
+            tui::open(id, cli.project.as_deref(), &cwd)
+        }
+        Action::Cancel { run } => {
+            let run = checks::cancel(ids::resolve(&run, Kind::Check)?)?;
+            print_check(json, &run, true, false)
+        }
         Action::Projects { action } => match action {
             None | Some(ProjectAction::Scan) => show_library(json, None),
             Some(ProjectAction::Add { root }) => show_library(json, Some(&root)),
@@ -377,7 +397,7 @@ impl ListedRun {
         }
     }
 }
-fn list_runs(json: bool, project: Option<uuid::Uuid>) -> Result<()> {
+fn load_runs(project: Option<uuid::Uuid>) -> Result<Vec<ListedRun>> {
     let mut runs: Vec<_> = store::runs_by_id(&store::db_path()?, project)?
         .into_iter()
         .map(ListedRun::History)
@@ -388,6 +408,10 @@ fn list_runs(json: bool, project: Option<uuid::Uuid>) -> Result<()> {
             .map(ListedRun::Check),
     );
     runs.sort_by(|a, b| b.date().cmp(a.date()));
+    Ok(runs)
+}
+fn list_runs(json: bool, project: Option<uuid::Uuid>) -> Result<()> {
+    let runs = load_runs(project)?;
     output(json, &runs, |view| view.runs(&runs))
 }
 

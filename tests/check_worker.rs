@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/terminal.rs"]
+mod terminal;
+
 use serde_json::Value;
 use std::{
     fs,
@@ -78,6 +81,7 @@ ps -o ppid= -p "$PPID" > .signals/worker
 i=0
 while [ ! -e .signals/release ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done
 if [ -e .signals/drift ]; then echo change >> Sample.xcodeproj; exit 0; fi
+if [ -e .signals/pass ]; then exit 0; fi
 echo 'hidden-private-gate-output' >&2
 exit 3
 "#,
@@ -332,4 +336,62 @@ fn migration_review_and_flutter_pin_stop_before_any_reservation() {
     );
     assert!(r["build"].is_null());
     assert!(!fixture.repo.join(".signals/worker").exists());
+}
+
+#[test]
+fn bare_tui_starts_detaches_and_reconnects_to_cancel_a_check() {
+    let f = Fixture::new("remote-next");
+    let open = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lift"));
+        cmd.current_dir(&f.repo)
+            .env("PATH", &f.path)
+            .env_remove("TOKEN")
+            .env("LIFT_HOME", f.temp.path().join("library"));
+        terminal::Session::launch(cmd)
+    };
+    let mut ui = open();
+    ui.send(b"c\r");
+    f.wait_gate();
+    ui.quit();
+    let runs = json(f.cli(&f.repo, &["runs"]));
+    let id = runs[0]["id"].as_str().unwrap();
+    assert_eq!(runs[0]["status"], "running");
+    let mut ui = open();
+    ui.send(b"x\r");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let state = json(f.cli(&f.repo, &["status", id]));
+        if state["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["stage"] == "cancel_requested")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "TUI cancellation did not reach the worker"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+    ui.quit();
+    let pending = json(f.cli(&f.repo, &["cancel", &id[..8]]));
+    assert_eq!(pending["status"], "running");
+    assert_eq!(
+        pending["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["stage"] == "cancel_requested")
+            .count(),
+        1
+    );
+    fs::write(f.repo.join(".signals/pass"), "").unwrap();
+    fs::write(f.repo.join(".signals/release"), "").unwrap();
+    let done = f.finish(id);
+    assert_eq!(done["status"], "cancelled");
+    assert_eq!(done["stage"], "gate");
+    assert!(done["archive"].is_null());
+    assert_eq!(json(f.cli(&f.repo, &["cancel", id]))["status"], "cancelled");
 }

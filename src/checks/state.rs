@@ -193,6 +193,39 @@ pub fn list_by_id(project: Option<uuid::Uuid>) -> Result<Vec<Check>> {
     Ok(runs)
 }
 
+pub(super) fn cancellation_requested(db: &Connection, id: Uuid) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM check_events WHERE run=?1 AND stage='cancel_requested')",
+        [id.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn cancel(id: Uuid) -> Result<Check> {
+    let current = status(id)?;
+    if current.status == "cancelled" {
+        return Ok(current);
+    }
+    let mut db = store::writer(&store::db_path()?)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status_now: String = tx.query_row(
+        "SELECT status FROM checks WHERE id=?1",
+        [id.to_string()],
+        |r| r.get(0),
+    )?;
+    if status_now != "cancelled" {
+        ensure!(
+            status_now == "running",
+            "only a running check can be cancelled (currently {status_now})"
+        );
+        if !cancellation_requested(&tx, id)? {
+            tx.execute("INSERT INTO check_events(run,stage,message) VALUES(?1,'cancel_requested','Cancellation requested. Waiting for the current phase to finish.')", [id.to_string()])?;
+        }
+    }
+    tx.commit()?;
+    status(id)
+}
+
 pub fn verify(id: Uuid) -> Result<Check> {
     let run = status(id)?;
     let path = run

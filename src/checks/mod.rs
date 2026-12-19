@@ -2,7 +2,7 @@ mod pipeline;
 mod seal;
 mod state;
 
-pub use state::{Check, Event, list, list_by_id, status, verify};
+pub use state::{Check, Event, cancel, list, list_by_id, status, verify};
 
 use std::{
     env,
@@ -51,7 +51,11 @@ struct Worker {
 impl Worker {
     fn event(&self, stage: &str, message: &str) -> Result<()> {
         let mut db = store::writer(&self.db)?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure!(
+            !state::cancellation_requested(&tx, self.id)?,
+            "check cancelled"
+        );
         tx.execute(
             "UPDATE checks SET stage=?2 WHERE id=?1",
             params![self.id.to_string(), stage],
@@ -239,23 +243,35 @@ pub fn worker(id: Uuid, manifest: &Path, checkout: &Path) -> Result<()> {
         pipeline::run(&w, &project, &config)
     })();
     let scratch = w.dir.join("scratch");
-    let result = result.and_then(|digest| {
-        if scratch.exists() {
-            fs::remove_dir_all(&scratch).context("remove private build scratch")?;
+    let cleanup = |path: &Path| -> Result<()> {
+        if path.try_exists()? {
+            fs::remove_dir_all(path).with_context(|| format!("clean {}", path.display()))?;
         }
-        Ok(digest)
-    });
-    let (status, digest, error) = match result {
-        Ok(digest) => ("checked", Some(digest), None),
-        Err(error) => {
-            let mut message = format!("{error:#}");
-            if scratch.exists() && fs::remove_dir_all(&scratch).is_err() {
-                message.push_str(" (could not clean private build scratch)");
-            }
-            ("failed", None, Some(message))
+        Ok(())
+    };
+    let result = match cleanup(&scratch) {
+        Ok(()) => result,
+        Err(cleanup_error) => Err(match result {
+            Ok(_) => cleanup_error,
+            Err(error) => error.context(cleanup_error),
+        }),
+    };
+    // Order the terminal state against concurrent cancel requests. Once a request
+    // exists it cannot be withdrawn, so archive cleanup can release the write lock.
+    let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let cancelled = state::cancellation_requested(&tx, id)?;
+    let (status, digest, error) = if cancelled {
+        tx.rollback()?;
+        cleanup(&scratch)?;
+        cleanup(&w.dir.join("Release.xcarchive"))?;
+        tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ("cancelled", None, None)
+    } else {
+        match result {
+            Ok(digest) => ("checked", Some(digest), None),
+            Err(error) => ("failed", None, Some(format!("{error:#}"))),
         }
     };
-    let tx = conn.transaction()?;
     tx.execute(
         "UPDATE checks SET status=?2,digest=?3,error=?4 WHERE id=?1",
         params![id.to_string(), status, digest, error],
@@ -265,7 +281,11 @@ pub fn worker(id: Uuid, manifest: &Path, checkout: &Path) -> Result<()> {
                 SELECT id,stage,?2 FROM checks WHERE id=?1",
         params![
             id.to_string(),
-            error.as_deref().unwrap_or("Checked archive ready")
+            error.as_deref().unwrap_or(if cancelled {
+                "Check cancelled"
+            } else {
+                "Checked archive ready"
+            })
         ],
     )?;
     tx.commit()?;

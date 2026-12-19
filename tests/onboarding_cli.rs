@@ -1,3 +1,6 @@
+#[path = "support/terminal.rs"]
+mod terminal;
+
 use serde_json::Value;
 use std::{
     fs,
@@ -298,4 +301,47 @@ fn printed_ids_select_the_right_project_and_receipt() {
     assert_eq!(s.ok(&["status", "r1"])["kind"], "legacy_receipt");
     assert!(!s.cli(&["status", "r1", "--follow"]).status.success());
     assert!(!s.cli(&["runs", "--json", "--human"]).status.success());
+}
+
+#[test]
+fn bare_piped_and_explicit_help_keep_the_command_reference() {
+    let s = Sandbox::new();
+    let help = s.cli(&["help"]);
+    assert!(help.status.success());
+    assert_eq!(s.cli(&["--help"]).stdout, help.stdout);
+    assert_eq!(s.cli(&[]).stdout, help.stdout);
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("Workspace") && text.contains("testflight") && text.contains("tui"));
+    assert!(!text.contains('\x1b'));
+    let tui = s.cli(&["tui"]);
+    assert!(!tui.status.success());
+    assert!(tui.stdout.is_empty());
+    assert!(
+        String::from_utf8(tui.stderr)
+            .unwrap()
+            .contains("interactive terminal")
+    );
+}
+
+#[test]
+fn tui_discovers_a_pasted_folder_and_previews_a_selected_workflow() {
+    let s = Sandbox::new();
+    demo_xcode(&s);
+    s.write(
+        "app/codemagic.yaml",
+        "workflows:\n  debug: {}\n  ios-release:\n    environment:\n      flutter: 3.50.0\n",
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lift"));
+    cmd.arg("tui")
+        .current_dir(s.root())
+        .env("LIFT_HOME", s.root().join("library"));
+    let mut ui = terminal::Session::launch(cmd);
+    ui.wait_for(b"projects");
+    ui.send(b"a\x1b[200~app\x1b[201~\r");
+    ui.wait_for(b"Codemagic");
+    ui.send(b"i\rj\r");
+    ui.wait_for(b"environment.flutter");
+    ui.send(b"\r");
+    ui.quit();
+    assert!(!s.root().join("app/lift.toml").exists());
 }
