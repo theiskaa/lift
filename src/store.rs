@@ -37,14 +37,14 @@ pub fn db_path() -> Result<PathBuf> {
         None => PathBuf::from(env::var_os("HOME").context("set HOME or LIFT_HOME")?)
             .join("Library/Application Support/Lift"),
     };
-    Ok(dir.join("history.sqlite3"))
+    Ok(env::current_dir()?.join(dir).join("history.sqlite3"))
 }
 
-fn version(conn: &Connection) -> Result<u32> {
+pub(crate) fn version(conn: &Connection) -> Result<u32> {
     Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
 }
 
-fn reader(path: &Path) -> Result<Connection> {
+pub(crate) fn reader(path: &Path) -> Result<Connection> {
     if !path.try_exists()? {
         let db = Connection::open_in_memory()?;
         db.execute_batch(SCHEMA)?;
@@ -53,14 +53,14 @@ fn reader(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(5))?;
     ensure!(
-        version(&db)? == 1,
+        matches!(version(&db)?, 1 | 2),
         "unsupported or incomplete history database: {}",
         path.display()
     );
     Ok(db)
 }
 
-fn writer(path: &Path) -> Result<Connection> {
+pub(crate) fn writer(path: &Path) -> Result<Connection> {
     let parent = path
         .parent()
         .context("history database needs a parent directory")?;
@@ -79,8 +79,12 @@ fn writer(path: &Path) -> Result<Connection> {
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match version(&tx)? {
-        0 => tx.execute_batch(SCHEMA)?,
-        1 => {}
+        0 => {
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(crate::checks::SCHEMA)?;
+        }
+        1 => tx.execute_batch(crate::checks::SCHEMA)?,
+        2 => {}
         other => anyhow::bail!("unsupported history schema {other}"),
     }
     tx.commit()?;
@@ -100,15 +104,9 @@ fn read_receipt(row: &Row<'_>) -> rusqlite::Result<Receipt> {
     })
 }
 
-pub fn import(path: &Path, p: &Project, records: &[Receipt], apply: bool) -> Result<ImportSummary> {
-    let team = p.team()?;
+pub(crate) fn validate_project(tx: &Connection, p: &Project) -> Result<()> {
     let id = p.id.to_string();
-    let mut db = if apply { writer(path)? } else { reader(path)? };
-    let tx = db.transaction_with_behavior(if apply {
-        TransactionBehavior::Immediate
-    } else {
-        TransactionBehavior::Deferred
-    })?;
+    let team = p.team()?;
     if let Some((stored_team, stored_bundle)) = tx
         .query_row("SELECT team,bundle FROM projects WHERE id=?1", [&id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -134,6 +132,29 @@ pub fn import(path: &Path, p: &Project, records: &[Receipt], apply: bool) -> Res
             p.apple.bundle
         );
     }
+    Ok(())
+}
+
+pub(crate) fn save_project(tx: &Connection, p: &Project) -> Result<()> {
+    let id = p.id.to_string();
+    let team = p.team()?;
+    tx.execute(
+        "INSERT INTO projects(id,name,team,bundle) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name",
+        params![id, p.name, team, p.apple.bundle],
+    )?;
+    Ok(())
+}
+
+pub fn import(path: &Path, p: &Project, records: &[Receipt], apply: bool) -> Result<ImportSummary> {
+    let id = p.id.to_string();
+    let mut db = if apply { writer(path)? } else { reader(path)? };
+    let tx = db.transaction_with_behavior(if apply {
+        TransactionBehavior::Immediate
+    } else {
+        TransactionBehavior::Deferred
+    })?;
+    validate_project(&tx, p)?;
     let existing = tx
         .prepare(&format!(
             "SELECT {RECEIPT_FIELDS} FROM uploads u WHERE project=?1"
@@ -142,11 +163,7 @@ pub fn import(path: &Path, p: &Project, records: &[Receipt], apply: bool) -> Res
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let (mut report, changes) = reconcile(existing, records)?;
     if apply {
-        tx.execute(
-            "INSERT INTO projects(id,name,team,bundle) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name",
-            params![id, p.name, team, p.apple.bundle],
-        )?;
+        save_project(&tx, p)?;
         for r in changes {
             tx.execute(
                 "INSERT INTO uploads(project,version,build,git_commit,uploaded,delivery,ipa,source,line)

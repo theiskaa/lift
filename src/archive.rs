@@ -22,6 +22,8 @@ pub struct Inspection {
 
 #[derive(Serialize)]
 pub struct Bundle {
+    #[serde(skip)]
+    pub(crate) path: PathBuf,
     pub id: String,
     pub version: String,
     pub build: String,
@@ -161,6 +163,7 @@ fn read_bundle(root: &Path, path: &Path) -> Result<Bundle> {
         symbols.display()
     );
     Ok(Bundle {
+        path: path.to_owned(),
         id: info.id,
         version: info.version,
         build: info.build,

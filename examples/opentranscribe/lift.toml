@@ -8,3 +8,30 @@ bundle = "xyz.opentranscribe"
 
 [inspect]
 extensions = ["xyz.opentranscribe.RecorderActivity"]
+
+[build]
+workspace = "ios/Runner.xcworkspace"
+scheme = "Runner"
+number = "remote-next"
+flutter = true
+dart_defines = ["STORAGE_KEY"]
+
+[build.provisioning]
+key_id_env = "ECHO_ASC_KEY_ID"
+issuer_env = "ECHO_ASC_ISSUER_ID"
+key_dir_env = "ECHO_ASC_KEY_DIR"
+
+[release]
+inputs = ["tool/checks.sh", "tool/whisper/fetch.sh", "internal/scripts/asc-latest-build.swift", "{manifest}/inspect.sh"]
+gate = ["sh", "tool/checks.sh"]
+branches = ["main"]
+prepare = [["sh", "tool/whisper/fetch.sh"]]
+env_file = "internal/signing/testflight.env"
+latest = ["swift", "internal/scripts/asc-latest-build.swift"]
+latest_env = ["ECHO_ASC_KEY_ID", "ECHO_ASC_ISSUER_ID", "APP_STORE_APPLE_ID"]
+latest_optional_env = ["ECHO_ASC_KEY_DIR"]
+inspect = ["sh", "{manifest}/inspect.sh"]
+inspect_env = ["STORAGE_KEY"]
+
+[release.inspect_warnings]
+"10" = "Runner.app needs its own privacy manifest before a public release."

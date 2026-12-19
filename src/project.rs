@@ -16,6 +16,8 @@ pub struct Project {
     pub apple: Apple,
     #[serde(default)]
     pub inspect: InspectRules,
+    pub build: Option<Build>,
+    pub release: Option<Release>,
 }
 
 #[derive(Deserialize)]
@@ -36,8 +38,11 @@ pub struct InspectRules {
 impl Project {
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let project: Self =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("parse {}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let project: Self = toml::from_str(text)?;
         ensure!(
             project.schema == 1,
             "unsupported manifest schema {}",
@@ -54,9 +59,10 @@ impl Project {
     }
 
     pub fn team(&self) -> Result<&str> {
-        self.apple.team.as_deref().context(
-            "set apple.team in lift.toml to identify the owner of these historical uploads",
-        )
+        self.apple
+            .team
+            .as_deref()
+            .context("set apple.team in lift.toml to identify the Apple developer team")
     }
 }
 
@@ -71,4 +77,56 @@ pub fn manifest_path(explicit: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
     cwd.ancestors()
         .map(|dir| dir.join("lift.toml"))
         .find(|p| p.is_file())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    pub project: Option<PathBuf>,
+    pub workspace: Option<PathBuf>,
+    pub scheme: String,
+    pub number: NumberPolicy,
+    #[serde(default)]
+    pub flutter: bool,
+    #[serde(default)]
+    pub dart_defines: Vec<String>,
+    pub provisioning: Option<Provisioning>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NumberPolicy {
+    GitCount,
+    RemoteNext,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provisioning {
+    pub key_id_env: String,
+    pub issuer_env: String,
+    pub key_dir_env: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Release {
+    pub gate: Vec<String>,
+    #[serde(default)]
+    pub branches: Vec<String>,
+    #[serde(default)]
+    pub prepare: Vec<Vec<String>>,
+    pub inspect: Option<Vec<String>>,
+    pub env_file: Option<PathBuf>,
+    pub latest: Option<Vec<String>>,
+    #[serde(default)]
+    pub latest_env: Vec<String>,
+    #[serde(default)]
+    pub latest_optional_env: Vec<String>,
+    #[serde(default)]
+    pub inspect_env: Vec<String>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub inspect_warnings: std::collections::BTreeMap<String, String>,
 }

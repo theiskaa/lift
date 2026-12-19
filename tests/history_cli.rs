@@ -119,3 +119,26 @@ fn concurrent_imports_store_the_upload_once() {
     );
     assert_eq!(l.ok(&["runs"]).as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn reads_v1_without_a_write_and_upgrades_it_on_the_next_import() {
+    let l = Library::new();
+    l.echo(ID);
+    l.ok(&["import", "history", "echo.tsv", "--apply"]);
+    let path = l.path().join("store/history.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE check_events; DROP TABLE checks; PRAGMA user_version=1;")
+        .unwrap();
+    let run = l.ok(&["runs"])[0].clone();
+    let version = || {
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(version(), 1);
+    assert_eq!(
+        l.ok(&["import", "history", "echo.tsv", "--apply"])["unchanged"],
+        1
+    );
+    assert_eq!(version(), 2);
+    assert_eq!(l.ok(&["runs"])[0], run);
+}

@@ -8,3 +8,14 @@ bundle = "dev.theiskaa.echo"
 
 [inspect]
 extensions = []
+
+[build]
+project = "Apps/Mobile/Echo.xcodeproj"
+scheme = "Mobile"
+number = "git-count"
+
+[release]
+inputs = ["internal/scripts/check.sh", "{manifest}/inspect.sh"]
+gate = ["sh", "internal/scripts/check.sh"]
+branches = ["main", "feat/ipad"]
+inspect = ["sh", "{manifest}/inspect.sh"]
