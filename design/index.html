@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark"><title>Lift · Release workspace</title>
+  <link rel="stylesheet" href="lift.css"><script src="lift.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to run</a>
+  <div id="shell">
+    <aside>
+      <header class="wordmark"><i class="mark" aria-hidden="true"></i>lift</header>
+      <div class="side-section"><span class="caption">Projects</span><span class="tiny mono" id="count"></span></div>
+      <nav id="projects" aria-label="Projects"></nav>
+      <div class="side-bottom"><button data-action="library"><span aria-hidden="true">⊞</span> Project library</button>
+        <button data-action="close"><span aria-hidden="true">×</span> Close dashboard</button>
+      </div>
+    </aside>
+    <main id="main" tabindex="-1"></main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"><header><h2 id="dialog-title"></h2><button class="icon" data-action="dismiss" aria-label="Close dialog">×</button></header><div id="dialog-body"></div></dialog>
+  <div id="notice" role="status"></div>
+</body>
+</html>
