@@ -1,0 +1,10 @@
+schema = 1
+id = "4ff4f0cd-26ba-48d4-9586-94e94303392a"
+name = "Echo"
+
+[apple]
+team = "A474HM679A"
+bundle = "dev.theiskaa.echo"
+
+[inspect]
+extensions = []

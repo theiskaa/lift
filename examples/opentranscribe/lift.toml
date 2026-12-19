@@ -1,0 +1,10 @@
+schema = 1
+id = "e2a113ff-5dc9-42d8-a811-f6ffdfa873da"
+name = "OpenTranscribe"
+
+[apple]
+team = "A474HM679A"
+bundle = "xyz.opentranscribe"
+
+[inspect]
+extensions = ["xyz.opentranscribe.RecorderActivity"]

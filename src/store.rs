@@ -1,0 +1,241 @@
+use std::{
+    env,
+    fs::{self, DirBuilder, OpenOptions},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
+use serde::Serialize;
+
+use crate::{
+    history::{ImportSummary, Receipt, reconcile},
+    project::Project,
+};
+
+const SCHEMA: &str = "
+CREATE TABLE projects(id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, team TEXT NOT NULL,
+    bundle TEXT NOT NULL, UNIQUE(team,bundle));
+CREATE TABLE uploads(id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id),
+    version TEXT NOT NULL, build TEXT NOT NULL, git_commit TEXT NOT NULL, uploaded TEXT NOT NULL,
+    delivery TEXT, ipa TEXT, source TEXT NOT NULL, line INTEGER NOT NULL,
+    UNIQUE(project,version,build), UNIQUE(project,delivery));
+CREATE TABLE sources(upload INTEGER NOT NULL REFERENCES uploads(id),
+    path TEXT NOT NULL, line INTEGER NOT NULL, PRIMARY KEY(upload,path,line));
+PRAGMA user_version=1;";
+const RECEIPT_FIELDS: &str =
+    "u.version,u.build,u.git_commit,u.uploaded,u.delivery,u.ipa,u.source,u.line";
+
+pub fn db_path() -> Result<PathBuf> {
+    let dir = match env::var_os("LIFT_HOME") {
+        Some(value) => {
+            ensure!(!value.is_empty(), "LIFT_HOME is empty");
+            PathBuf::from(value)
+        }
+        None => PathBuf::from(env::var_os("HOME").context("set HOME or LIFT_HOME")?)
+            .join("Library/Application Support/Lift"),
+    };
+    Ok(dir.join("history.sqlite3"))
+}
+
+fn version(conn: &Connection) -> Result<u32> {
+    Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+}
+
+fn reader(path: &Path) -> Result<Connection> {
+    if !path.try_exists()? {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        return Ok(db);
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    ensure!(
+        version(&db)? == 1,
+        "unsupported or incomplete history database: {}",
+        path.display()
+    );
+    Ok(db)
+}
+
+fn writer(path: &Path) -> Result<Connection> {
+    let parent = path
+        .parent()
+        .context("history database needs a parent directory")?;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match version(&tx)? {
+        0 => tx.execute_batch(SCHEMA)?,
+        1 => {}
+        other => anyhow::bail!("unsupported history schema {other}"),
+    }
+    tx.commit()?;
+    Ok(db)
+}
+
+fn read_receipt(row: &Row<'_>) -> rusqlite::Result<Receipt> {
+    Ok(Receipt {
+        version: row.get(0)?,
+        build: row.get(1)?,
+        commit: row.get(2)?,
+        uploaded_local: row.get(3)?,
+        delivery: row.get(4)?,
+        ipa: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
+        source: PathBuf::from(row.get::<_, String>(6)?),
+        line: row.get(7)?,
+    })
+}
+
+pub fn import(path: &Path, p: &Project, records: &[Receipt], apply: bool) -> Result<ImportSummary> {
+    let team = p.team()?;
+    let id = p.id.to_string();
+    let mut db = if apply { writer(path)? } else { reader(path)? };
+    let tx = db.transaction_with_behavior(if apply {
+        TransactionBehavior::Immediate
+    } else {
+        TransactionBehavior::Deferred
+    })?;
+    if let Some((stored_team, stored_bundle)) = tx
+        .query_row("SELECT team,bundle FROM projects WHERE id=?1", [&id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()?
+    {
+        ensure!(
+            stored_team == team && stored_bundle == p.apple.bundle,
+            "project ID already belongs to {stored_team}/{stored_bundle}"
+        );
+    }
+    if let Some(owner) = tx
+        .query_row(
+            "SELECT id FROM projects WHERE team=?1 AND bundle=?2",
+            params![team, p.apple.bundle],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        ensure!(
+            owner == id,
+            "{team}/{} already belongs to project {owner}",
+            p.apple.bundle
+        );
+    }
+    let existing = tx
+        .prepare(&format!(
+            "SELECT {RECEIPT_FIELDS} FROM uploads u WHERE project=?1"
+        ))?
+        .query_map([&id], read_receipt)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let (mut report, changes) = reconcile(existing, records)?;
+    if apply {
+        tx.execute(
+            "INSERT INTO projects(id,name,team,bundle) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name",
+            params![id, p.name, team, p.apple.bundle],
+        )?;
+        for r in changes {
+            tx.execute(
+                "INSERT INTO uploads(project,version,build,git_commit,uploaded,delivery,ipa,source,line)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(project,version,build) DO UPDATE SET
+                    delivery=excluded.delivery, ipa=excluded.ipa",
+                params![
+                    id, r.version, r.build, r.commit, r.uploaded_local, r.delivery,
+                    r.ipa.as_ref().map(|path| path.to_string_lossy()),
+                    r.source.to_string_lossy(), r.line,
+                ],
+            )?;
+        }
+        let mut source = tx.prepare(
+            "INSERT INTO sources(upload,path,line)
+             SELECT id,?4,?5 FROM uploads WHERE project=?1 AND version=?2 AND build=?3
+             ON CONFLICT(upload,path,line) DO NOTHING",
+        )?;
+        for r in records {
+            source.execute(params![
+                id,
+                r.version,
+                r.build,
+                r.source.to_string_lossy(),
+                r.line
+            ])?;
+        }
+        report.applied = true;
+    }
+    tx.commit()?;
+    Ok(report)
+}
+
+#[derive(Serialize)]
+pub struct ImportLocation {
+    pub path: String,
+    pub line: usize,
+}
+
+#[derive(Serialize)]
+pub struct Run {
+    pub id: i64,
+    pub project_id: String,
+    pub project: String,
+    pub team: String,
+    pub bundle: String,
+    pub kind: &'static str,
+    pub status: &'static str,
+    #[serde(flatten)]
+    pub receipt: Receipt,
+    pub ipa_present: Option<bool>,
+    pub sources: Vec<ImportLocation>,
+}
+
+pub fn runs(path: &Path, project: Option<&Project>) -> Result<Vec<Run>> {
+    let db = reader(path).with_context(|| format!("open history {}", path.display()))?;
+    let sql = format!(
+        "SELECT {RECEIPT_FIELDS},u.id,p.id,p.name,p.team,p.bundle
+         FROM uploads u JOIN projects p ON u.project=p.id
+         WHERE (?1 IS NULL OR p.id=?1) ORDER BY u.uploaded DESC,u.id DESC"
+    );
+    let mut query = db.prepare(&sql)?;
+    let mut sources =
+        db.prepare("SELECT path,line FROM sources WHERE upload=?1 ORDER BY path,line")?;
+    let rows = query.query_map([project.map(|p| p.id.to_string())], |row| {
+        let receipt = read_receipt(row)?;
+        let ipa_present = receipt
+            .ipa
+            .as_ref()
+            .map(|path| fs::metadata(path).is_ok_and(|m| m.is_file()));
+        Ok(Run {
+            id: row.get(8)?,
+            sources: sources
+                .query_map([row.get::<_, i64>(8)?], |source| {
+                    Ok(ImportLocation {
+                        path: source.get(0)?,
+                        line: source.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            project_id: row.get(9)?,
+            project: row.get(10)?,
+            team: row.get(11)?,
+            bundle: row.get(12)?,
+            kind: "legacy_receipt",
+            status: "uploaded",
+            receipt,
+            ipa_present,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
