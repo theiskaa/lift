@@ -262,3 +262,40 @@ fn fresh_init_then_doctor_and_registry_survive_restart() {
     let r = s.ok(&["projects"]);
     assert_eq!(projects(&r)[0]["checkouts"][0]["available"], false);
 }
+
+#[test]
+fn printed_ids_select_the_right_project_and_receipt() {
+    let s = Sandbox::new();
+    s.manifest("apps/a", A, "one");
+    s.manifest("apps/b", B, "two");
+    s.write("uploads.tsv","# build\tversion\tcommit\tuploaded\tdelivery\n13\t1.4\t0123456789012345678901234567890123456789\t2026-12-19 19:59:36\tunknown\n");
+    s.ok(&[
+        "import",
+        "history",
+        "uploads.tsv",
+        "--apply",
+        "--project",
+        "apps/a",
+    ]);
+    let json = s.ok(&["projects", "add", "apps"]);
+    assert_eq!(projects(&json)[0]["id"], A);
+    let o = s.cli(&["projects", "--human"]);
+    assert!(o.status.success());
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(text.contains("LAST UPLOAD") && text.contains("1.4 (13)"));
+    assert!(!text.contains('\x1b'));
+    let id = text
+        .lines()
+        .find_map(|l| {
+            let mut f = l.split_whitespace();
+            (f.next() == Some("Demo")).then(|| f.next().unwrap())
+        })
+        .unwrap();
+    assert!(id.len() > 8);
+    assert_eq!(s.ok(&["projects", "show", id])["id"], A);
+    assert!(!s.cli(&["projects", "show", &id[..8]]).status.success());
+    assert_eq!(s.ok(&["runs", "--project", id])[0]["build"], "13");
+    assert_eq!(s.ok(&["status", "r1"])["kind"], "legacy_receipt");
+    assert!(!s.cli(&["status", "r1", "--follow"]).status.success());
+    assert!(!s.cli(&["runs", "--json", "--human"]).status.success());
+}

@@ -2,7 +2,7 @@ mod pipeline;
 mod seal;
 mod state;
 
-pub use state::{Check, list, list_by_id, status, verify};
+pub use state::{Check, Event, list, list_by_id, status, verify};
 
 use std::{
     env,
@@ -273,13 +273,20 @@ pub fn worker(id: Uuid, manifest: &Path, checkout: &Path) -> Result<()> {
 }
 
 pub fn follow(id: Uuid, progress: bool) -> Result<Check> {
+    follow_events(id, |e| {
+        if progress {
+            eprintln!("  {}   {}", e.stage, e.message);
+        }
+        Ok(())
+    })
+}
+
+pub fn follow_events(id: Uuid, mut on_event: impl FnMut(&Event) -> Result<()>) -> Result<Check> {
     let mut seen = 0;
     loop {
         let run = status(id)?;
-        if progress {
-            for e in run.events.iter().filter(|e| e.seq > seen) {
-                eprintln!("  {}   {}", e.stage, e.message);
-            }
+        for e in run.events.iter().filter(|e| e.seq > seen) {
+            on_event(e)?;
         }
         if let Some(e) = run.events.last() {
             seen = e.seq;

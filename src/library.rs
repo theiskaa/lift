@@ -335,13 +335,16 @@ pub fn locate(id: Uuid, folder: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn resolve(id: Uuid, cwd: &Path) -> Result<PathBuf> {
+pub fn saved(id: Uuid) -> Result<Entry> {
     let db = store::reader(&store::db_path()?)?;
     let id = canonical_id(&db, &id.to_string())?;
-    let p = entries(&db)?
+    entries(&db)?
         .into_iter()
         .find(|p| p.id == id)
-        .context("unknown project ID; run lift projects scan")?;
+        .context("unknown project ID; run lift projects scan")
+}
+pub fn resolve(id: Uuid, cwd: &Path) -> Result<PathBuf> {
+    let p = saved(id)?;
     let mut paths = vec![];
     for c in p.checkouts {
         if c.available

@@ -239,6 +239,33 @@ pub fn runs(path: &Path, project: Option<&Project>) -> Result<Vec<Run>> {
 }
 
 pub fn runs_by_id(path: &Path, project: Option<uuid::Uuid>) -> Result<Vec<Run>> {
+    query_runs(path, project, None)
+}
+
+/// Most recently recorded upload for each canonical project, including merged aliases.
+pub fn latest_uploads() -> Result<std::collections::BTreeMap<String, (String, String)>> {
+    let db = reader(&db_path()?)?;
+    let group = crate::library::filter_column(&db, "u.project")?;
+    let mut q=db.prepare(&format!(
+        "SELECT project_id,version,build FROM (
+            SELECT {group} AS project_id,u.version,u.build,
+                   ROW_NUMBER() OVER (PARTITION BY {group} ORDER BY u.uploaded DESC,u.id DESC) AS position
+            FROM uploads u
+        ) WHERE position=1"
+    ))?;
+    Ok(
+        q.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?,
+    )
+}
+
+pub fn receipt(id: i64) -> Result<Run> {
+    query_runs(&db_path()?, None, Some(id))?
+        .pop()
+        .context("unknown upload receipt")
+}
+
+fn query_runs(path: &Path, project: Option<uuid::Uuid>, receipt: Option<i64>) -> Result<Vec<Run>> {
     let db = reader(path).with_context(|| format!("open history {}", path.display()))?;
     let group = crate::library::filter_column(&db, "p.id")?;
     let selected = project
@@ -247,12 +274,12 @@ pub fn runs_by_id(path: &Path, project: Option<uuid::Uuid>) -> Result<Vec<Run>> 
     let sql = format!(
         "SELECT {RECEIPT_FIELDS},u.id,p.id,p.name,p.team,p.bundle
          FROM uploads u JOIN projects p ON u.project=p.id
-         WHERE (?1 IS NULL OR {group}=?1) ORDER BY u.uploaded DESC,u.id DESC"
+         WHERE (?1 IS NULL OR {group}=?1) AND (?2 IS NULL OR u.id=?2) ORDER BY u.uploaded DESC,u.id DESC"
     );
     let mut query = db.prepare(&sql)?;
     let mut sources =
         db.prepare("SELECT path,line FROM sources WHERE upload=?1 ORDER BY path,line")?;
-    let rows = query.query_map([selected], |row| {
+    let rows = query.query_map(params![selected, receipt], |row| {
         let receipt = read_receipt(row)?;
         let ipa_present = receipt
             .ipa

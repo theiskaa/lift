@@ -1,14 +1,18 @@
+mod terminal;
 use std::{
     env,
     io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
 };
+use terminal::{Screen, Tone};
 
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use lift::{
-    archive, checks, codemagic, history, library, onboarding,
+    archive, checks, codemagic, history,
+    ids::{self, Kind},
+    library, onboarding,
     project::{Project, manifest_path},
     store,
 };
@@ -18,18 +22,21 @@ use serde::Serialize;
 #[command(version, about = "Build and inspect iOS release archives on this Mac")]
 struct Cli {
     /// Project directory, lift.toml, or saved project ID.
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, global = true, value_name = "PATH_OR_ID")]
     project: Option<PathBuf>,
     /// Emit JSON. Piped command output also defaults to JSON.
     #[arg(long, global = true)]
     json: bool,
+    /// Show the terminal layout even when piping output.
+    #[arg(long, global = true, conflicts_with = "json")]
+    human: bool,
     #[command(subcommand)]
     command: Option<Action>,
 }
 
 #[derive(Subcommand)]
 enum Action {
-    /// Show saved projects and discover manifests in their folders.
+    /// Browse saved projects and discover checkouts.
     Projects {
         #[command(subcommand)]
         action: Option<ProjectAction>,
@@ -48,8 +55,9 @@ enum Action {
     },
     /// Inspect the archived app, embedded iOS extensions and matching debug symbols.
     Inspect { archive: PathBuf },
-    /// Build an iOS archive and stop after inspection.
+    /// Build and inspect an iOS archive with --check.
     Testflight {
+        /// Run project checks, build the archive and verify its contents.
         #[arg(long, required = true)]
         check: bool,
         /// Follow this run later with lift status RUN --follow.
@@ -62,21 +70,25 @@ enum Action {
         #[arg(long)]
         request_id: Option<uuid::Uuid>,
     },
-    /// Show the durable state and events for a check run.
+    /// Inspect a check or a saved upload receipt.
     Status {
-        run: uuid::Uuid,
+        #[arg(value_parser=status_arg)]
+        run: String,
         #[arg(long)]
         follow: bool,
     },
     /// Verify the saved archive against the seal from its check.
-    Verify { run: uuid::Uuid },
+    Verify {
+        #[arg(value_parser=id_arg)]
+        run: String,
+    },
     #[command(name = "__check-worker", hide = true)]
     Worker {
         id: uuid::Uuid,
         manifest: PathBuf,
         checkout: PathBuf,
     },
-    /// List checks and historical uploads, newest first.
+    /// Browse checks and uploads, newest first.
     Runs,
     /// Preview or apply an import.
     Import {
@@ -100,69 +112,76 @@ enum Source {
 
 #[derive(Subcommand)]
 enum ProjectAction {
+    /// Show the full project ID, Apple destination and checkout paths.
+    Show {
+        #[arg(value_parser=id_arg)]
+        id: String,
+    },
     /// Save this directory and scan it for projects.
     Add { root: PathBuf },
     /// Refresh the saved roots, including nested checkouts.
     Scan,
     /// Reconnect a saved project to its manifest.
-    Locate { id: uuid::Uuid, path: PathBuf },
+    Locate {
+        #[arg(value_parser=id_arg)]
+        id: String,
+        path: PathBuf,
+    },
     /// Preview a registry merge of two IDs for one Apple destination.
     Merge {
-        old: uuid::Uuid,
-        #[arg(long)]
-        into: uuid::Uuid,
+        #[arg(value_parser=id_arg)]
+        old: String,
+        #[arg(long,value_parser=id_arg)]
+        into: String,
         #[arg(long)]
         apply: bool,
     },
 }
 
+fn id_arg(value: &str) -> std::result::Result<String, String> {
+    if value.parse::<uuid::Uuid>().is_ok() || ids::is_prefix(value) {
+        Ok(value.to_owned())
+    } else {
+        Err("use a full UUID or its unique prefix (at least 8 hex digits)".into())
+    }
+}
+fn receipt_id(value: &str) -> Option<i64> {
+    let n = value.strip_prefix('r')?;
+    if !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse::<i64>().ok().filter(|id| *id > 0)
+}
+fn status_arg(value: &str) -> std::result::Result<String, String> {
+    if receipt_id(value).is_some() {
+        Ok(value.to_owned())
+    } else {
+        id_arg(value).map_err(|msg| format!("{msg}, or a receipt ID such as r2"))
+    }
+}
+
 fn show_library(json: bool, root: Option<&std::path::Path>) -> Result<()> {
     let lib = library::scan(root)?;
-    output(json, &lib, |out| {
-        if lib.projects.is_empty() {
-            writeln!(
-                out,
-                "No saved projects. Add a folder with lift projects add PATH."
-            )?;
-        }
-        for p in &lib.projects {
-            writeln!(out, "{}  {}  {}", p.id, p.name, p.bundle)?;
-            for c in &p.checkouts {
-                writeln!(
-                    out,
-                    "  {}{}",
-                    c.path.display(),
-                    if c.available { "" } else { " (unavailable)" }
-                )?;
-            }
-        }
-        for path in &lib.codemagic {
-            writeln!(out, "Codemagic  {}", path.display())?;
-        }
-        for msg in &lib.issues {
-            writeln!(out, "{msg}")?;
-        }
-        Ok(())
-    })
+    output(json, &lib, |view| view.projects(&lib))
 }
 fn output<T: Serialize>(
     json: bool,
     value: &T,
-    human: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    human: impl FnOnce(&mut Screen) -> Result<()>,
 ) -> Result<()> {
     let mut out = io::stdout().lock();
     if json {
         serde_json::to_writer_pretty(&mut out, value)?;
         writeln!(out)?;
     } else {
-        human(&mut out)?;
+        human(&mut Screen::new(&mut out, false))?;
     }
     Ok(())
 }
 
 fn execute(cli: Cli, json: bool) -> Result<()> {
     let Some(action) = cli.command else {
-        Cli::command().print_help()?;
+        cli_command().print_help()?;
         return Ok(());
     };
     if let Action::Worker {
@@ -182,7 +201,10 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
         .project
         .as_deref()
         .filter(|p| !p.exists())
-        .and_then(|p| p.to_str()?.parse::<uuid::Uuid>().ok());
+        .and_then(|p| p.to_str())
+        .filter(|s| s.parse::<uuid::Uuid>().is_ok() || ids::is_prefix(s))
+        .map(|s| ids::resolve(s, Kind::Project))
+        .transpose()?;
     let selection = || -> Result<Option<PathBuf>> {
         if let Some(id) = id {
             return Ok(Some(library::resolve(id, &cwd)?));
@@ -212,42 +234,27 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
         Action::Projects { action } => match action {
             None | Some(ProjectAction::Scan) => show_library(json, None),
             Some(ProjectAction::Add { root }) => show_library(json, Some(&root)),
+            Some(ProjectAction::Show { id }) => {
+                let p = ids::project(&id)?;
+                output(json, &p, |view| view.project(&p))
+            }
             Some(ProjectAction::Locate { id, path }) => {
+                let id = ids::resolve(&id, Kind::Project)?;
                 let p = library::locate(id, &path)?;
-                output(json, &p, |out| {
-                    writeln!(out, "Located {id} at {}", p.display())
-                })
+                output(json, &p, |view| view.located(&id.to_string(), &p))
             }
             Some(ProjectAction::Merge { old, into, apply }) => {
-                let r = library::merge(old, into, apply)?;
-                output(json, &r, |out| {
-                    writeln!(
-                        out,
-                        "{} {} into {} · {}",
-                        if apply { "Merged" } else { "Preview" },
-                        r.from,
-                        r.into,
-                        r.destination
-                    )?;
-                    writeln!(out, "{} checks, {} uploads", r.checks, r.uploads)?;
-                    for p in &r.checkouts {
-                        writeln!(out, "  {}", p.display())?;
-                    }
-                    Ok(())
-                })
+                let r = library::merge(
+                    ids::resolve(&old, Kind::Project)?,
+                    ids::resolve(&into, Kind::Project)?,
+                    apply,
+                )?;
+                output(json, &r, |view| view.merged(&r))
             }
         },
         Action::Init { options, apply } => {
             let r = onboarding::init(&root()?, &options, apply)?;
-            output(json, &r, |out| {
-                writeln!(
-                    out,
-                    "{} {}\n{}",
-                    if apply { "Created" } else { "Preview" },
-                    r.path.display(),
-                    r.manifest
-                )
-            })
+            output(json, &r, |view| view.init(&r))
         }
         Action::Doctor { checkout } => {
             let manifest = selection()?
@@ -257,19 +264,7 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
                 .unwrap_or_else(|| manifest.parent().unwrap().into())
                 .canonicalize()?;
             let d = onboarding::doctor(&manifest, &checkout)?;
-            output(json, &d, |out| {
-                writeln!(out, "{}", d.project)?;
-                for f in &d.findings {
-                    writeln!(
-                        out,
-                        "  {:<5} {:<10} {}",
-                        if f.ok { "ok" } else { "needs" },
-                        f.phase,
-                        f.detail
-                    )?;
-                }
-                Ok(())
-            })?;
+            output(json, &d, |view| view.doctor(&d))?;
             anyhow::ensure!(d.ready, "local setup needs attention");
             Ok(())
         }
@@ -277,35 +272,7 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
             source: Source::Codemagic(options),
         } => {
             let r = codemagic::import(&root()?, &options)?;
-            output(json, &r, |out| {
-                writeln!(
-                    out,
-                    "{} {} from {}",
-                    if r.unchanged {
-                        "Unchanged"
-                    } else if r.applied {
-                        "Applied"
-                    } else {
-                        "Preview"
-                    },
-                    r.workflow,
-                    r.source
-                )?;
-                for i in &r.items {
-                    writeln!(out, "  {}  {}  {}", i.location, i.disposition, i.detail)?;
-                }
-                for k in &r.changes {
-                    writeln!(out, "  Set {k}")?;
-                }
-                for c in &r.conflicts {
-                    writeln!(
-                        out,
-                        "  Conflict {}  local {:?}  proposed {:?}",
-                        c.field, c.local, c.proposed
-                    )?;
-                }
-                Ok(())
-            })?;
+            output(json, &r, |view| view.migration(&r))?;
             anyhow::ensure!(
                 !options.apply || r.conflicts.is_empty(),
                 "resolve import conflicts before applying"
@@ -328,15 +295,13 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
                 &root,
             )?;
             if detach {
-                output(json, &serde_json::json!({"id":id}), |out| {
-                    writeln!(out, "{id}")
-                })?;
+                output(json, &serde_json::json!({"id":id}), |view| view.started(id))?;
             } else {
                 if !json {
-                    eprintln!("Check {id}. Reattach with lift status {id} --follow");
+                    Screen::new(&mut io::stderr().lock(), true).started(id)?;
                 }
-                let run = checks::follow(id, !json)?;
-                print_check(json, &run, false)?;
+                let run = follow_run(id, json)?;
+                print_check(json, &run, false, false)?;
                 anyhow::ensure!(
                     run.status == "checked",
                     "check {id}: {}",
@@ -346,12 +311,21 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
             Ok(())
         }
         Action::Status { run, follow } => {
+            if let Some(id) = receipt_id(&run) {
+                anyhow::ensure!(
+                    !follow,
+                    "an upload receipt is complete; use lift status {run}"
+                );
+                let r = store::receipt(id)?;
+                return output(json, &r, |view| view.receipt(&r));
+            }
+            let run = ids::resolve(&run, Kind::Check)?;
             let r = if follow {
-                checks::follow(run, !json)?
+                follow_run(run, json)?
             } else {
                 checks::status(run)?
             };
-            print_check(json, &r, !follow)?;
+            print_check(json, &r, !follow, false)?;
             anyhow::ensure!(
                 !follow || r.status == "checked",
                 "check {run}: {}",
@@ -359,24 +333,15 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
             );
             Ok(())
         }
-        Action::Verify { run } => print_check(json, &checks::verify(run)?, false),
+        Action::Verify { run } => print_check(
+            json,
+            &checks::verify(ids::resolve(&run, Kind::Check)?)?,
+            false,
+            true,
+        ),
         Action::Inspect { archive: path } => {
             let report = archive::inspect(&path, load_project()?.as_ref())?;
-            output(json, &report, |out| {
-                writeln!(
-                    out,
-                    "{} {} ({})   team {}",
-                    report.app.id, report.app.version, report.app.build, report.team
-                )?;
-                let extensions = report.extensions.iter().map(|bundle| ("Extension", bundle));
-                for (kind, bundle) in std::iter::once(("App", &report.app)).chain(extensions) {
-                    writeln!(out, "{kind}   {}", bundle.id)?;
-                    for (arch, uuid) in &bundle.symbol_uuids {
-                        writeln!(out, "  dSYM matched   {arch}   {uuid}")?;
-                    }
-                }
-                Ok(())
-            })
+            output(json, &report, |view| view.inspect(&report))
         }
         Action::Import {
             source: Source::History { file, apply },
@@ -386,21 +351,7 @@ fn execute(cli: Cli, json: bool) -> Result<()> {
             )?;
             let records = history::read_history(&file)?;
             let report = store::import(&store::db_path()?, &p, &records, apply)?;
-            output(json, &report, |out| {
-                writeln!(
-                    out,
-                    "{} · {}   {} new, {} enriched, {} unchanged",
-                    if apply {
-                        "Applied"
-                    } else {
-                        "Preview (use --apply to save)"
-                    },
-                    p.name,
-                    report.added,
-                    report.enriched,
-                    report.unchanged
-                )
-            })
+            output(json, &report, |view| view.imported(&p.name, &report))
         }
         Action::Runs => list_runs(
             json,
@@ -437,76 +388,55 @@ fn list_runs(json: bool, project: Option<uuid::Uuid>) -> Result<()> {
             .map(ListedRun::Check),
     );
     runs.sort_by(|a, b| b.date().cmp(a.date()));
-    output(json, &runs, |out| {
-        if runs.is_empty() {
-            return writeln!(out, "No release history yet.");
-        }
-        writeln!(
-            out,
-            "{:<36}  {:<19}  {:<18} {:<9} {:<8} {:<9} STATUS",
-            "ID", "TIME (LOCAL)", "PROJECT", "VERSION", "BUILD", "COMMIT"
-        )?;
-        for run in &runs {
-            let (id, name, version, build, commit, status) = match run {
-                ListedRun::History(r) => (
-                    r.id.to_string(),
-                    r.project.as_str(),
-                    r.receipt.version.as_str(),
-                    r.receipt.build.clone(),
-                    r.receipt.commit.as_str(),
-                    "uploaded (legacy)",
-                ),
-                ListedRun::Check(r) => (
-                    r.id.to_string(),
-                    r.project.as_str(),
-                    r.version.as_deref().unwrap_or("—"),
-                    r.build.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-                    r.commit.as_deref().unwrap_or(""),
-                    r.status.as_str(),
-                ),
-            };
-            writeln!(
-                out,
-                "{id:<36}  {:<19}  {name:<18} {version:<9} {build:<8} {:<9} {status}",
-                run.date(),
-                commit.get(..8).unwrap_or("—")
-            )?;
+    output(json, &runs, |view| view.runs(&runs))
+}
+
+fn follow_run(id: uuid::Uuid, json: bool) -> Result<checks::Check> {
+    let mut started = false;
+    checks::follow_events(id, |event| {
+        if !json {
+            let mut stderr = io::stderr().lock();
+            let mut screen = Screen::new(&mut stderr, true);
+            if !started {
+                screen.section("Timeline (UTC)")?;
+                started = true;
+            }
+            screen.event(event)?;
         }
         Ok(())
     })
 }
 
-fn print_check(json: bool, r: &checks::Check, show_events: bool) -> Result<()> {
-    output(json, r, |out| {
-        writeln!(out, "{}   {}   {} · {}", r.id, r.project, r.status, r.stage)?;
-        if show_events {
-            for event in &r.events {
-                writeln!(out, "  {}   {}   {}", event.at, event.stage, event.message)?;
-            }
-        }
-        if let Some(path) = &r.archive {
-            writeln!(out, "Archive   {}", path.display())?;
-        }
-        if let Some(digest) = &r.sha256 {
-            writeln!(out, "SHA-256   {digest}")?;
-        }
-        if let Some(error) = &r.error {
-            writeln!(out, "{error}")?;
-        }
-        Ok(())
-    })
+fn print_check(json: bool, r: &checks::Check, events: bool, verified: bool) -> Result<()> {
+    output(json, r, |view| view.check(r, events, verified))
+}
+
+fn cli_command() -> clap::Command {
+    use clap::builder::styling::{AnsiColor, Styles};
+    let styles = Styles::styled()
+        .header(clap::builder::styling::Style::new().bold())
+        .literal(AnsiColor::Cyan.on_default())
+        .usage(clap::builder::styling::Style::new().bold())
+        .placeholder(clap::builder::styling::Style::new().dimmed());
+    let command = Cli::command().styles(styles);
+    let mut bytes = Vec::new();
+    terminal::root_help(&mut Screen::new(&mut bytes, false), &command)
+        .expect("write help to memory");
+    command.override_help(String::from_utf8(bytes).expect("UTF-8 help text"))
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let json = cli.json || !io::stdout().is_terminal();
+    let cli = Cli::from_arg_matches(&cli_command().get_matches()).unwrap_or_else(|e| e.exit());
+    let json = cli.json || (!cli.human && !io::stdout().is_terminal());
     match execute(cli, json) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if json {
                 eprintln!("{}", serde_json::json!({"error":format!("{error:#}")}));
             } else {
-                eprintln!("lift: {error:#}");
+                let mut stderr = io::stderr().lock();
+                let mut view = Screen::new(&mut stderr, true);
+                let _ = view.line(&format!("Error  {error:#}"), Tone::Bad);
             }
             ExitCode::FAILURE
         }

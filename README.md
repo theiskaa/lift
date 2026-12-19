@@ -25,7 +25,7 @@ Choose a root once. Each `lift projects` or `lift projects scan` refreshes its s
 
 `init` previews a manifest using the Xcode project, shared archive schemes and Release settings. Use `--container` and `--scheme` when a repo contains multiple apps. Supply `--team` or `--bundle` if an xcconfig supplies those values dynamically. `--apply` creates the manifest and registers the checkout. Set the gate for your app and commit the manifest. `doctor` reports the local tools, scripts, version pin, signing references and checkout conditions that need attention. For a separately stored manifest, supply `--checkout PATH` to doctor.
 
-Use `--project ID` to select a saved project. With multiple available checkouts, run inside one or choose its path. History is available by ID while the source folder is offline. To combine two IDs for the same Apple team and app, preview `lift projects merge OLD --into ID`, then repeat with `--apply`. Both IDs continue to find the original run and upload records.
+Use the short ID from `lift projects` with `lift projects show ID` for its full UUID, destination, and checkout paths. Use `--project ID` to select a saved project. With multiple available checkouts, run inside one or choose its path. History is available by ID while the source folder is offline. To combine two IDs for the same Apple team and app, preview `lift projects merge OLD --into ID`, then repeat with `--apply`. Both IDs continue to find the original run and upload records.
 
 ## Import a Codemagic workflow
 
@@ -96,9 +96,9 @@ lift runs --project path/to/checkout --json
 
 The first command previews additions, enriched receipts, and existing entries. Applying records the entire file in one SQLite transaction. Rerunning the import preserves existing run IDs. Contradictory receipts produce an error naming the source row. Both legacy header orders are supported. The importer retains the original local timestamp and all contributing source locations. A recorded IPA path can be missing on this Mac.
 
-`lift runs` shows all projects when called outside a project. Within a project it shows that app’s history. An imported receipt records the upload. Apple processing and tester availability require separate evidence.
+`lift runs` shows all projects when called outside a project. Within a project it shows that app’s history. Open a row with `lift status ID`. Checks have short hexadecimal IDs and imported upload receipts have IDs such as `r2`. Full check UUIDs also work with status and verification. An imported receipt records the upload. Apple processing and tester availability require separate evidence.
 
-History lives in `~/Library/Application Support/Lift/history.sqlite3`. Set `LIFT_HOME` to use another directory. Terminal output is human-readable. Redirected output and `--json` produce JSON.
+History lives in `~/Library/Application Support/Lift/history.sqlite3`. Set `LIFT_HOME` to use another directory. Terminal output is human-readable. Redirected output and `--json` produce JSON. Use `--human` to pipe the formatted view and `NO_COLOR=1` for monochrome terminal output.
 
 ## Development
 

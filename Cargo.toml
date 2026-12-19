@@ -8,7 +8,8 @@ publish = false
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive","wrap_help"] }
+console = "0.16"
 dotenvy = "0.15"
 libc = "0.2"
 plist = "1"
@@ -21,5 +22,6 @@ sha2 = "0.10"
 tempfile = "3"
 toml = "1"
 toml_edit = "0.25"
+unicode-segmentation = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
 walkdir = "2"

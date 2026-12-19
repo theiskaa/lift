@@ -158,7 +158,7 @@ fn detach_reconnect_and_repeated_request_share_one_worker() {
     let id = f.launch(&f.repo, &["--request-id", key]);
     f.wait_gate();
     assert_eq!(f.launch(&f.repo, &["--request-id", key]), id);
-    assert_eq!(json(f.cli(&f.repo, &["status", &id]))["stage"], "gate");
+    assert_eq!(json(f.cli(&f.repo, &["status", &id[..8]]))["stage"], "gate");
     let other = f.launch(&f.repo, &[]);
     assert!(
         f.finish(&other)["error"]
