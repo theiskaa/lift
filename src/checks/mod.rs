@@ -1,5 +1,8 @@
+mod plan;
+pub use plan::{BuildPlan, plan};
 mod pipeline;
 mod seal;
+pub use seal::digest as archive_digest;
 mod state;
 
 pub use state::{Check, Event, cancel, list, list_by_id, status, verify};
@@ -318,16 +321,38 @@ pub fn follow_events(id: Uuid, mut on_event: impl FnMut(&Event) -> Result<()>) -
     }
 }
 
-fn success(command: &mut Command, label: &str) -> Result<()> {
-    let result = command.status().with_context(|| format!("start {label}"))?;
-    ensure!(result.success(), "{label} failed ({result})");
-    Ok(())
-}
-fn capture(command: &mut Command, label: &str) -> Result<String> {
-    let out = command
-        .stdout(Stdio::piped())
-        .output()
-        .with_context(|| format!("start {label}"))?;
-    ensure!(out.status.success(), "{label} failed ({})", out.status);
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+impl Worker {
+    // Only fixed operation labels, exit statuses and timings enter the replayable log.
+    // Hook arguments and tool stdout/stderr may contain project credentials.
+    fn tool_event(
+        &self,
+        label: &str,
+        status: std::process::ExitStatus,
+        started: std::time::Instant,
+    ) -> Result<()> {
+        let elapsed = started.elapsed().as_secs_f64();
+        let msg = format!("{label} · {status} · {elapsed:.2}s");
+        store::writer(&self.db)?.execute("INSERT INTO check_events(run,stage,message) SELECT id,stage,?2 FROM checks WHERE id=?1",
+            params![self.id.to_string(),msg])?;
+        Ok(())
+    }
+    fn success(&self, command: &mut Command, label: &str) -> Result<()> {
+        let started = std::time::Instant::now();
+        let status = command.status().with_context(|| format!("start {label}"))?;
+        self.tool_event(label, status, started)?;
+        ensure!(status.success(), "{label} failed ({status})");
+        Ok(())
+    }
+    fn capture(&self, command: &mut Command, label: &str) -> Result<String> {
+        let started = std::time::Instant::now();
+        let out = command
+            .stdout(Stdio::piped())
+            .output()
+            .with_context(|| format!("start {label}"))?;
+        if label != "git" {
+            self.tool_event(label, out.status, started)?;
+        }
+        ensure!(out.status.success(), "{label} failed ({})", out.status);
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    }
 }

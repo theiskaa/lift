@@ -3,7 +3,7 @@ use super::{
     Tone::{self, *},
     path_label,
 };
-use crate::ListedRun;
+use crate::{ListOptions, ListedRun};
 use anyhow::Result;
 use lift::{
     archive, checks, codemagic, history,
@@ -48,12 +48,20 @@ fn build(version: Option<&str>, number: Option<&str>) -> String {
 }
 
 impl Screen<'_> {
-    pub fn projects(&mut self, lib: &library::Library) -> Result<()> {
-        self.heading("Projects", &format!("({})", lib.projects.len()))?;
+    pub fn projects(&mut self, lib: &library::Library, options: &ListOptions) -> Result<()> {
+        if options.quiet {
+            if !lib.projects.is_empty() {
+                let ids = Ids::load(Kind::Project)?;
+                for project in &lib.projects {
+                    self.id(&options.id(&ids, project.id.parse()?))?;
+                }
+            }
+            return Ok(());
+        }
         if lib.projects.is_empty() {
             self.line("No saved projects yet.", Muted)?;
             if lib.roots.is_empty() {
-                self.line("lift projects add <folder>", Accent)?;
+                self.line("lift project add <folder>", Accent)?;
             } else {
                 self.line("Run lift init --apply in an app to register it.", Plain)?;
             }
@@ -65,7 +73,7 @@ impl Screen<'_> {
                 let (status, tone) = checkout(p);
                 rows.push([
                     Cell::new(&p.name, Strong),
-                    Cell::new(ids.short(p.id.parse()?), Accent),
+                    Cell::new(options.id(&ids, p.id.parse()?), Accent),
                     Cell::new(
                         uploads
                             .get(&p.id)
@@ -87,8 +95,6 @@ impl Screen<'_> {
                 ],
                 &rows,
             )?;
-            self.gap()?;
-            self.line("lift projects show <id>", Muted)?;
         }
         if !lib.codemagic.is_empty() {
             self.section("Codemagic files")?;
@@ -106,8 +112,8 @@ impl Screen<'_> {
     }
     pub fn project(&mut self, p: &library::Entry) -> Result<()> {
         let (status, tone) = checkout(p);
-        self.heading(&p.name, "Project")?;
-        self.field("ID", &p.id, Accent)?;
+        self.field("Project", &p.id, Accent)?;
+        self.field("Name", &p.name, Strong)?;
         self.field("Bundle ID", &p.bundle, Plain)?;
         if let Some((version, number)) = store::latest_uploads()?.get(&p.id) {
             self.field("Last upload", &build(Some(version), Some(number)), Plain)?;
@@ -117,6 +123,9 @@ impl Screen<'_> {
         }
         self.field("Checkout", &status, tone)?;
         for c in &p.checkouts {
+            if let Some(source) = &c.source {
+                self.field("Source", &path_label(source), Strong)?;
+            }
             self.field(
                 if c.available { "Local" } else { "Offline" },
                 &path_label(&c.path),
@@ -257,20 +266,30 @@ impl Screen<'_> {
         self.field("Unchanged", &r.unchanged.to_string(), Muted)?;
         Ok(())
     }
-    pub fn runs(&mut self, runs: &[ListedRun]) -> Result<()> {
-        self.heading("Run history", &count(runs.len(), "record", "records"))?;
+    pub fn runs(&mut self, runs: &[ListedRun], options: &ListOptions) -> Result<()> {
         if runs.is_empty() {
-            self.line("No release history yet.", Muted)?;
+            if !options.quiet {
+                self.line("No release history yet.", Muted)?;
+            }
             return Ok(());
         }
         let ids = Ids::load(Kind::Check)?;
+        let run_id = |run: &ListedRun| match run {
+            ListedRun::History(r) => format!("r{}", r.id),
+            ListedRun::Check(r) => options.id(&ids, r.id),
+        };
+        if options.quiet {
+            for run in runs {
+                self.id(&run_id(run))?;
+            }
+            return Ok(());
+        }
         let mut rows = vec![];
         for run in runs {
-            let (name, version, id, status, commit) = match run {
+            let (name, version, status, commit) = match run {
                 ListedRun::History(r) => (
                     r.project.as_str(),
                     build(Some(&r.receipt.version), Some(&r.receipt.build)),
-                    format!("r{}", r.id),
                     "uploaded",
                     Some(r.receipt.commit.as_str()),
                 ),
@@ -280,7 +299,6 @@ impl Screen<'_> {
                         r.version.as_deref(),
                         r.build.map(|b| b.to_string()).as_deref(),
                     ),
-                    ids.short(r.id),
                     r.status.as_str(),
                     r.commit.as_deref(),
                 ),
@@ -290,7 +308,7 @@ impl Screen<'_> {
                 Cell::new(name, Strong),
                 Cell::new(version, Plain),
                 Cell::new(status, tone),
-                Cell::new(id, Accent),
+                Cell::new(run_id(run), Accent),
                 Cell::new(run.date().get(..16).unwrap_or(run.date()), Plain),
                 Cell::new(commit.and_then(|s| s.get(..8)).unwrap_or("—"), Muted),
             ]);
@@ -306,19 +324,17 @@ impl Screen<'_> {
             ],
             &rows,
         )?;
-        self.gap()?;
-        self.line("lift status <id>", Muted)?;
         Ok(())
     }
     pub fn receipt(&mut self, r: &store::Run) -> Result<()> {
-        self.heading(&r.project, "Upload receipt")?;
+        self.field("Receipt", &format!("r{}", r.id), Accent)?;
+        self.field("Project", &r.project, Strong)?;
         self.field("Status", "Uploaded", Good)?;
         self.field(
             "Build",
             &build(Some(&r.receipt.version), Some(&r.receipt.build)),
             Strong,
         )?;
-        self.field("ID", &format!("r{}", r.id), Accent)?;
         self.field(
             "Uploaded",
             &format!("{} (local)", r.receipt.uploaded_local),
@@ -333,6 +349,12 @@ impl Screen<'_> {
             self.field("IPA", &path_label(p), Plain)?;
         }
         for s in &r.sources {
+            if s.line == 0
+                && let Some(run) = s.path.strip_prefix("lift:")
+            {
+                self.field("Lift run", run, Accent)?;
+                continue;
+            }
             self.field(
                 "Source",
                 &format!("{}:{}", path_label(Path::new(&s.path)), s.line),
@@ -356,14 +378,11 @@ impl Screen<'_> {
         Ok(())
     }
     pub fn check(&mut self, r: &checks::Check, events: bool, verified: bool) -> Result<()> {
-        self.heading(
-            &r.project,
-            if verified {
-                "Archive verified"
-            } else {
-                "Release check"
-            },
-        )?;
+        self.field("Run", &r.id.to_string(), Accent)?;
+        self.field("Project", &r.project, Strong)?;
+        if verified {
+            self.field("Archive seal", "Verified", Good)?;
+        }
         let (label, tone) = state(&r.status);
         self.field("Status", label, tone)?;
         self.field("Stage", &r.stage, Plain)?;
@@ -375,7 +394,6 @@ impl Screen<'_> {
             ),
             Strong,
         )?;
-        self.field("Run", &r.id.to_string(), Accent)?;
         self.field("Started", &format!("{} (local)", r.started_local), Plain)?;
         if let Some(c) = &r.commit {
             self.field("Commit", c, Plain)?;

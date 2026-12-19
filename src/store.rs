@@ -299,7 +299,17 @@ fn query_runs(path: &Path, project: Option<uuid::Uuid>, receipt: Option<i64>) ->
             project: row.get(10)?,
             team: row.get(11)?,
             bundle: row.get(12)?,
-            kind: "legacy_receipt",
+            kind: if receipt.line == 0
+                && receipt
+                    .source
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("lift:"))
+                    .is_some_and(|s| s.parse::<uuid::Uuid>().is_ok())
+            {
+                "delivery_receipt"
+            } else {
+                "legacy_receipt"
+            },
             status: "uploaded",
             receipt,
             ipa_present,

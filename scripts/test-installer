@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Run the release's curl installer against a disposable HTTPS release mirror."""
+import functools
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+
+
+def run(*args, env=None, check=True):
+    return subprocess.run(args, env=env, capture_output=True, text=True, check=check)
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+
+def verify(distribution, scratch):
+    mirror = scratch / "mirror"
+    mirror.mkdir()
+    installer = mirror / "install.sh"
+    shutil.copyfile(distribution / installer.name, installer)
+    formula = (distribution / "lift.rb").read_text()
+    url = next(line.split('"')[1] for line in formula.splitlines() if line.startswith("  url "))
+    archive = mirror / url.rsplit("/", 1)[1]
+    shutil.copyfile(distribution / archive.name, archive)
+
+    key, cert = scratch / "key.pem", scratch / "cert.pem"
+    config = scratch / "openssl.cnf"
+    config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
+                      "[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                      "basicConstraints=critical,CA:TRUE\n")
+    run("/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-days", "1", "-keyout", key, "-out", cert, "-config", config)
+    handler = functools.partial(Handler, directory=str(mirror))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            check_install(server.server_port, scratch, cert, archive)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def check_install(port, scratch, cert, archive):
+    home = scratch / "new user"
+    home.mkdir()
+    base = f"https://127.0.0.1:{port}"
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+           "CURL_CA_BUNDLE": str(cert), "LIFT_RELEASE_BASE": base,
+           "NO_PROXY": "127.0.0.1", "INSTALL_URL": base + "/install.sh"}
+    pipeline = 'curl --proto "=https" --proto-redir "=https" -fsSL "$INSTALL_URL" | /bin/sh'
+    def install(check=True):
+        result = run("/bin/bash", "-o", "pipefail", "-c", pipeline, env=env, check=False)
+        if check and result.returncode:
+            raise RuntimeError(result.stderr + result.stdout)
+        return result
+
+    install()
+    binary = home / ".local/bin/lift"
+    assert run(binary, "--version", env=env).stdout.strip() == "lift 0.1.0"
+    entries = [home / base / "skills/lift/SKILL.md" for base in (".agents", ".claude")]
+    assert all("lift skill show" in p.read_text() for p in entries)
+    source = Path(__file__).resolve().parents[1] / "agent-plugin/skills/lift/SKILL.md"
+    assert run(binary, "skill", "show", env=env).stdout == source.read_text()
+    assert not json.loads(run(binary, "ls", "--json", env=env).stdout)["projects"]
+    install()
+    digest = hashlib.sha256(binary.read_bytes()).digest()
+    run(binary, "skill", "remove", env=env)
+    assert all(not p.exists() for p in entries)
+    entries[1].parent.mkdir(parents=True)
+    entries[1].write_text("My own guide\n")
+    assert install(check=False).returncode != 0
+    assert entries[1].read_text() == "My own guide\n" and not entries[0].exists()
+    entries[1].unlink()
+    archive.write_bytes(b"incomplete archive")
+    assert install(check=False).returncode != 0
+    assert hashlib.sha256(binary.read_bytes()).digest() == digest
+    assert all(not p.exists() for p in entries)
+    print("Passed HTTPS install, repeat install, both skill registrations, guide output, "
+          "removal, existing-skill conflict, and checksum rejection.")
+
+
+if __name__ == "__main__":
+    dist = Path(sys.argv[1] if len(sys.argv) > 1 else "target/distribution").resolve()
+    with tempfile.TemporaryDirectory(prefix="lift-curl-test-") as temp:
+        verify(dist, Path(temp))

@@ -1,0 +1,11 @@
+{
+  "name": "lift",
+  "interface": { "displayName": "Lift" },
+  "plugins": [
+    {
+      "name": "lift",
+      "source": { "source": "local", "path": "./agent-plugin" },
+      "category": "Developer Tools"
+    }
+  ]
+}

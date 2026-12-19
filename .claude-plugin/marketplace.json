@@ -1,0 +1,16 @@
+{
+  "name": "lift",
+  "owner": {
+    "name": "theiskaa"
+  },
+  "plugins": [
+    {
+      "name": "lift",
+      "source": "./agent-plugin",
+      "description": "Work with local iOS release builds through the Lift CLI."
+    }
+  ],
+  "metadata": {
+    "description": "Local iOS releases with Lift."
+  }
+}

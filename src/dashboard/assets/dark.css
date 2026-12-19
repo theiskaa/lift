@@ -1,0 +1,64 @@
+:root {
+  color-scheme: dark;
+  --panel: #191b19;
+  --card: #262925;
+  --ink: #eeefeb;
+  --ink-2: #bdc1b8;
+  --ink-3: #9ba095;
+  --fill: rgb(240 244 235 / 0.07);
+  --fill-2: rgb(240 244 235 / 0.13);
+  --line: rgb(240 244 235 / 0.12);
+  --blue: #86b9ff;
+  --blue-ink: #101c2b;
+  --green: #77cd94;
+  --red: #ff9b9b;
+  --red-wash: #402b2b;
+  --amber: #e5bd73;
+  --glass: 0 0 0 1px var(--line), 0 3px 12px rgb(0 0 0 / 0.2);
+  --float: 0 0 0 1px var(--line), 0 14px 36px rgb(0 0 0 / 0.48);
+}
+.brand i::after {
+  background: var(--panel);
+  box-shadow: 0 4px 0 var(--panel);
+}
+.btn.primary,
+.skip,
+#notice,
+.status-mark,
+.btn.danger,
+.step[data-state="failed"] .dot {
+  color: var(--panel);
+}
+.problem-head .raw {
+  color: var(--red);
+}
+.menu-item[aria-selected="true"],
+.menu-item[aria-selected="true"] small,
+.menu-item[aria-selected="true"] .key {
+  color: var(--blue-ink);
+}
+#sheet::backdrop {
+  background: rgb(0 0 0 / 0.58);
+}
+::selection {
+  background: rgb(134 185 255 / 0.3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .row:hover,
+  .step:hover {
+    background: var(--fill);
+  }
+  .btn.primary:hover:not(:disabled) {
+    background: #fff;
+  }
+  .btn.blue:hover:not(:disabled) {
+    background: #a1caff;
+  }
+  .btn.danger:hover:not(:disabled) {
+    background: #ffb2b2;
+  }
+  .picker:hover {
+    box-shadow: 0 0 0 1px var(--ink-3);
+  }
+}

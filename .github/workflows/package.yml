@@ -1,0 +1,52 @@
+name: Test and package Lift
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: [v0.1.0]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  package:
+    needs: check
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/tags/v0.1.0'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: scripts/package-macos target/release-assets
+      - run: scripts/test-installer target/release-assets
+      - run: scripts/test-package-macos target/release-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lift-0.1.0-macos
+          path: target/release-assets/
+          if-no-files-found: error
+
+  draft-release:
+    needs: package
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lift-0.1.0-macos
+          path: assets
+      - name: Create draft with the tested installer, archive, checksum and formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create v0.1.0 --verify-tag --draft --title "Lift 0.1.0" --generate-notes assets/*

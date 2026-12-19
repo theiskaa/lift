@@ -1,0 +1,10 @@
+{
+  "name": "lift",
+  "version": "0.1.0",
+  "description": "Build iOS releases locally and deliver checked archives with the Lift CLI.",
+  "license": "MIT",
+  "author": {
+    "name": "theiskaa"
+  },
+  "homepage": "https://github.com/theiskaa/lift"
+}

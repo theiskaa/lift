@@ -13,7 +13,7 @@ fn field(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-pub(super) fn digest(root: &Path) -> Result<String> {
+pub fn digest(root: &Path) -> Result<String> {
     ensure!(
         fs::symlink_metadata(root)?.is_dir(),
         "archive is not a directory"

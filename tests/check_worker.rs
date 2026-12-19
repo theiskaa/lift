@@ -1,8 +1,5 @@
 #![cfg(unix)]
 
-#[path = "support/terminal.rs"]
-mod terminal;
-
 use serde_json::Value;
 use std::{
     fs,
@@ -339,25 +336,13 @@ fn migration_review_and_flutter_pin_stop_before_any_reservation() {
 }
 
 #[test]
-fn bare_tui_starts_detaches_and_reconnects_to_cancel_a_check() {
+fn detached_local_build_can_be_cancelled_by_another_cli_session() {
     let f = Fixture::new("remote-next");
-    let open = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lift"));
-        cmd.current_dir(&f.repo)
-            .env("PATH", &f.path)
-            .env_remove("TOKEN")
-            .env("LIFT_HOME", f.temp.path().join("library"));
-        terminal::Session::launch(cmd)
-    };
-    let mut ui = open();
-    ui.send(b"c\r");
+    let response = json(f.cli(&f.repo, &["build", "--detach"]));
+    let id = response["id"].as_str().unwrap();
     f.wait_gate();
-    ui.quit();
-    let runs = json(f.cli(&f.repo, &["runs"]));
-    let id = runs[0]["id"].as_str().unwrap();
-    assert_eq!(runs[0]["status"], "running");
-    let mut ui = open();
-    ui.send(b"x\r");
+    assert_eq!(json(f.cli(&f.repo, &["runs"]))[0]["id"], id);
+    json(f.cli(&f.repo, &["cancel", id]));
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         let state = json(f.cli(&f.repo, &["status", id]));
@@ -371,12 +356,11 @@ fn bare_tui_starts_detaches_and_reconnects_to_cancel_a_check() {
         }
         assert!(
             Instant::now() < deadline,
-            "TUI cancellation did not reach the worker"
+            "cancellation did not reach the worker"
         );
         thread::sleep(Duration::from_millis(30));
     }
-    ui.quit();
-    let pending = json(f.cli(&f.repo, &["cancel", &id[..8]]));
+    let pending = json(f.cli(&f.repo, &["run", "cancel", &id[..8]]));
     assert_eq!(pending["status"], "running");
     assert_eq!(
         pending["events"]
@@ -393,5 +377,131 @@ fn bare_tui_starts_detaches_and_reconnects_to_cancel_a_check() {
     assert_eq!(done["status"], "cancelled");
     assert_eq!(done["stage"], "gate");
     assert!(done["archive"].is_null());
+    let quiet = f.cli(&f.repo, &["run", "ls", "--quiet", "--short=false"]);
+    assert!(quiet.status.success());
+    assert_eq!(String::from_utf8(quiet.stdout).unwrap().trim(), id);
+    assert_eq!(
+        json(f.cli(&f.repo, &["run", "inspect", id]))["status"],
+        "cancelled"
+    );
+    let logs = json(f.cli(&f.repo, &["run", "logs", id, "--step", "cancel_requested"]));
+    assert_eq!(logs.as_array().unwrap().len(), 1);
+    assert_eq!(logs[0]["stage"], "cancel_requested");
     assert_eq!(json(f.cli(&f.repo, &["cancel", id]))["status"], "cancelled");
+}
+
+#[test]
+fn build_preview_reads_configuration_without_launching_a_worker() {
+    let f = Fixture::new("remote-next");
+    let plan = json(f.cli(&f.repo, &["testflight", "--dry-run"]));
+    assert_eq!(
+        plan["checkout"],
+        f.repo.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert!(
+        plan["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s[0] == "Archive")
+    );
+    assert!(
+        plan["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s[0] == "Upload")
+    );
+    let local = json(f.cli(&f.repo, &["testflight", "--dry-run", "--check"]));
+    assert_eq!(local, json(f.cli(&f.repo, &["build", "--dry-run"])));
+    assert!(
+        !f.cli(&f.repo, &["build", "--from", "12345678"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        local["steps"].as_array().unwrap().last().unwrap()[0],
+        "Seal"
+    );
+    assert!(!f.temp.path().join("library").exists());
+    assert!(
+        !f.cli(&f.repo, &["testflight", "--dry-run", "--detach"])
+            .status
+            .success()
+    );
+    assert!(
+        !f.cli(&f.repo, &["testflight", "--check", "--from", "11223344"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn local_build_uses_the_external_manifest_and_selected_source_folder() {
+    let f = Fixture::new("remote-next");
+    let manifest = f.temp.path().join("separate.toml");
+    fs::copy(f.repo.join("lift.toml"), &manifest).unwrap();
+    let run = |mode| {
+        json(f.cli(
+            f.temp.path(),
+            &[
+                "build",
+                mode,
+                "--project",
+                manifest.to_str().unwrap(),
+                "--checkout",
+                f.repo.to_str().unwrap(),
+            ],
+        ))
+    };
+    let plan = run("--dry-run");
+    assert_eq!(
+        plan["checkout"],
+        f.repo.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert!(!f.temp.path().join("library").exists());
+    run("--detach");
+    f.wait_gate();
+    let runs = json(f.cli(&f.repo, &["runs"]));
+    assert_eq!(
+        runs[0]["checkout"],
+        f.repo.canonicalize().unwrap().to_str().unwrap()
+    );
+    fs::write(f.repo.join(".signals/release"), "").unwrap();
+    f.finish(runs[0]["id"].as_str().unwrap());
+}
+
+#[test]
+fn linked_checkout_resolves_from_inside_the_app_and_survives_discovery() {
+    let f = Fixture::new("remote-next");
+    let manifest = f.temp.path().join("external.toml");
+    fs::rename(f.repo.join("lift.toml"), &manifest).unwrap();
+    let args = [
+        "projects",
+        "link",
+        "77fa08b8-2260-4f48-8be0-43dd3350093c",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--checkout",
+        f.repo.to_str().unwrap(),
+    ];
+    json(f.cli(&f.repo, &args));
+    json(f.cli(&f.repo, &["projects", "scan"]));
+    fs::create_dir(f.repo.join("nested")).unwrap();
+    for args in [
+        vec!["testflight", "--dry-run"],
+        vec!["testflight", "--dry-run", "--project", "77fa08b8"],
+        vec![
+            "testflight",
+            "--dry-run",
+            "--project",
+            manifest.to_str().unwrap(),
+        ],
+    ] {
+        let plan = json(f.cli(&f.repo.join("nested"), &args));
+        assert_eq!(
+            plan["checkout"],
+            f.repo.canonicalize().unwrap().to_str().unwrap()
+        );
+    }
 }

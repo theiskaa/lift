@@ -19,6 +19,17 @@ pub struct Project {
     pub build: Option<Build>,
     pub release: Option<Release>,
     pub migration: Option<Migration>,
+    #[serde(default)]
+    pub testflight: TestFlight,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestFlight {
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub what_to_test: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]

@@ -1,6 +1,3 @@
-#[path = "support/terminal.rs"]
-mod terminal;
-
 use serde_json::Value;
 use std::{
     fs,
@@ -295,6 +292,41 @@ fn printed_ids_select_the_right_project_and_receipt() {
         })
         .unwrap();
     assert!(id.len() > 8);
+    for args in [
+        &["ls"][..],
+        &["list"],
+        &["project", "ls"],
+        &["project", "list"],
+    ] {
+        assert_eq!(s.ok(args), json, "{args:?}");
+    }
+    let quiet = s.cli(&["ls", "-q"]);
+    assert!(quiet.status.success());
+    let quiet = String::from_utf8(quiet.stdout).unwrap();
+    assert_eq!(quiet.lines().count(), 2);
+    assert_eq!(quiet.lines().next(), Some(id));
+    let full = s.cli(&["project", "ls", "--short=false", "--quiet"]);
+    assert!(full.status.success());
+    assert_eq!(
+        String::from_utf8(full.stdout).unwrap(),
+        format!("{A}\n{B}\n")
+    );
+    assert!(!s.cli(&["ls", "--quiet", "--json"]).status.success());
+    assert_eq!(s.ok(&["project", "inspect", id])["id"], A);
+    let inspected = s.cli(&["project", "inspect", id, "--human"]);
+    assert!(inspected.status.success());
+    assert!(
+        String::from_utf8(inspected.stdout)
+            .unwrap()
+            .starts_with(&format!("Project: {A}\nName: Demo\n"))
+    );
+    let runs = s.ok(&["runs", "--project", id]);
+    assert_eq!(s.ok(&["--project", id, "run", "list"]), runs);
+    let quiet = s.cli(&["run", "ls", "-q", "--project", id]);
+    assert!(quiet.status.success());
+    assert_eq!(quiet.stdout, b"r1\n");
+    assert_eq!(s.ok(&["run", "inspect", "r1"]), s.ok(&["status", "r1"]));
+    assert!(text.starts_with("PROJECT ") && !text.contains('─'));
     assert_eq!(s.ok(&["projects", "show", id])["id"], A);
     assert!(!s.cli(&["projects", "show", &id[..8]]).status.success());
     assert_eq!(s.ok(&["runs", "--project", id])[0]["build"], "13");
@@ -311,37 +343,30 @@ fn bare_piped_and_explicit_help_keep_the_command_reference() {
     assert_eq!(s.cli(&["--help"]).stdout, help.stdout);
     assert_eq!(s.cli(&[]).stdout, help.stdout);
     let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.contains("Workspace") && text.contains("testflight") && text.contains("tui"));
-    assert!(!text.contains('\x1b'));
-    let tui = s.cli(&["tui"]);
-    assert!(!tui.status.success());
-    assert!(tui.stdout.is_empty());
-    assert!(
-        String::from_utf8(tui.stderr)
-            .unwrap()
-            .contains("interactive terminal")
-    );
-}
-
-#[test]
-fn tui_discovers_a_pasted_folder_and_previews_a_selected_workflow() {
-    let s = Sandbox::new();
-    demo_xcode(&s);
-    s.write(
-        "app/codemagic.yaml",
-        "workflows:\n  debug: {}\n  ios-release:\n    environment:\n      flutter: 3.50.0\n",
-    );
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lift"));
-    cmd.arg("tui")
-        .current_dir(s.root())
-        .env("LIFT_HOME", s.root().join("library"));
-    let mut ui = terminal::Session::launch(cmd);
-    ui.wait_for(b"projects");
-    ui.send(b"a\x1b[200~app\x1b[201~\r");
-    ui.wait_for(b"Codemagic");
-    ui.send(b"i\rj\r");
-    ui.wait_for(b"environment.flutter");
-    ui.send(b"\r");
-    ui.quit();
-    assert!(!s.root().join("app/lift.toml").exists());
+    assert!(text.contains("lift ui") && text.contains("lift build --dry-run"));
+    assert!(!text.contains("tui") && !text.contains('\x1b'));
+    assert!(text.starts_with("Build, inspect and deliver iOS releases"));
+    for section in [
+        "Usage:",
+        "Common commands:",
+        "Resources:",
+        "Other:",
+        "Options:",
+    ] {
+        assert!(text.lines().any(|line| line == section), "{section}");
+    }
+    for resource in ["project", "run"] {
+        let bare = s.cli(&[resource]);
+        assert!(bare.status.success());
+        assert_eq!(bare.stdout, s.cli(&[resource, "--help"]).stdout);
+        assert_eq!(bare.stdout, s.cli(&["help", resource]).stdout);
+        let text = String::from_utf8(bare.stdout).unwrap();
+        assert!(text.contains("Commands:") && text.contains("Global options:"));
+        assert!(text.contains("ls") && text.contains("inspect"));
+    }
+    assert_eq!(s.ok(&["version"])["version"], env!("CARGO_PKG_VERSION"));
+    let removed = s.cli(&["tui"]);
+    assert!(!removed.status.success());
+    assert!(String::from_utf8_lossy(&removed.stderr).contains("unrecognized subcommand"));
+    assert!(!s.root().join("history").exists());
 }

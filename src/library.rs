@@ -1,3 +1,4 @@
+mod watch;
 use crate::{project::Project, store};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -8,6 +9,7 @@ use std::{
 };
 use uuid::Uuid;
 use walkdir::{DirEntry, WalkDir};
+pub use watch::DiscoveryWatch;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE roots(path TEXT PRIMARY KEY NOT NULL);
@@ -17,13 +19,31 @@ CREATE INDEX checkout_projects ON checkouts(project);
 CREATE TABLE aliases(old TEXT PRIMARY KEY NOT NULL, target TEXT NOT NULL);
 PRAGMA user_version=3;";
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Checkout {
     pub path: PathBuf,
     pub manifest_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<PathBuf>,
     pub available: bool,
 }
-#[derive(Serialize)]
+impl Checkout {
+    pub fn root(&self) -> &Path {
+        self.source
+            .as_deref()
+            .unwrap_or_else(|| self.path.parent().unwrap_or(&self.path))
+    }
+}
+
+fn has_links(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkout_links')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+#[derive(Clone, Serialize)]
 pub struct Entry {
     pub id: String,
     pub name: String,
@@ -125,12 +145,16 @@ fn entries(db: &Connection) -> Result<Vec<Entry>> {
         add(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, None)?;
     }
     if store::version(db)? >= 3 {
-        let mut q = db.prepare(
-            "SELECT project,name,team,bundle,path,available FROM checkouts ORDER BY available,path",
-        )?;
+        let sql = if has_links(db)? {
+            "SELECT c.project,c.name,c.team,c.bundle,c.path,c.available,l.source FROM checkouts c LEFT JOIN checkout_links l ON l.manifest=c.path AND l.project=c.project ORDER BY c.path,l.source"
+        } else {
+            "SELECT project,name,team,bundle,path,available,NULL FROM checkouts ORDER BY path"
+        };
+        let mut q = db.prepare(sql)?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             let id: String = r.get(0)?;
+            let source = r.get::<_, Option<String>>(6)?.map(PathBuf::from);
             add(
                 id.clone(),
                 r.get(1)?,
@@ -139,7 +163,8 @@ fn entries(db: &Connection) -> Result<Vec<Entry>> {
                 Some(Checkout {
                     manifest_id: id,
                     path: PathBuf::from(r.get::<_, String>(4)?),
-                    available: r.get(5)?,
+                    available: r.get::<_, bool>(5)? && source.as_ref().is_none_or(|p| p.is_dir()),
+                    source,
                 }),
             )?;
         }
@@ -199,23 +224,25 @@ pub(crate) fn install(root: &Path, old: Option<&str>, new: &str) -> Result<()> {
 
 pub fn snapshot() -> Result<Library> {
     let db = store::reader(&store::db_path()?)?;
+    let (codemagic, issues) = if db.table_exists(None, "discovery_report")? {
+        let (files, issues): (String, String) = db.query_row(
+            "SELECT files,issues FROM discovery_report WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        (
+            serde_json::from_str(&files)?,
+            serde_json::from_str(&issues)?,
+        )
+    } else {
+        Default::default()
+    };
     Ok(Library {
         projects: entries(&db)?,
         roots: root_list(&db)?,
-        ..Default::default()
+        codemagic,
+        issues,
     })
-}
-
-/// Register a single selected manifest without adding its parent as a discovery root.
-pub fn remember(manifest: &Path) -> Result<Uuid> {
-    let path = manifest.canonicalize()?;
-    let project = Project::load(&path)?;
-    let mut db = store::writer(&store::db_path()?)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    save(&tx, &path, &project)?;
-    let id = canonical_id(&tx, &project.id.to_string())?.parse()?;
-    tx.commit()?;
-    Ok(id)
 }
 
 /// Persist the folder before discovery so closing a viewer during its scan is harmless.
@@ -304,6 +331,12 @@ pub fn scan(add: Option<&Path>) -> Result<Library> {
             manifests.insert(p);
         }
     }
+    if has_links(&tx)? {
+        let mut q = tx.prepare("SELECT DISTINCT manifest FROM checkout_links")?;
+        for path in q.query_map([], |r| r.get::<_, String>(0))? {
+            manifests.insert(path?.into());
+        }
+    }
     tx.execute("UPDATE checkouts SET available=0", [])?;
     for path in manifests {
         if !path.is_file() {
@@ -318,6 +351,9 @@ pub fn scan(add: Option<&Path>) -> Result<Library> {
         }
     }
     let projects = entries(&tx)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS discovery_report(id INTEGER PRIMARY KEY,files TEXT NOT NULL,issues TEXT NOT NULL)")?;
+    tx.execute("INSERT INTO discovery_report VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET files=excluded.files, issues=excluded.issues",
+        params![serde_json::to_string(&sources)?, serde_json::to_string(&issues)?])?;
     tx.commit()?;
     Ok(Library {
         roots,
@@ -371,32 +407,110 @@ pub fn saved(id: Uuid) -> Result<Entry> {
         .find(|p| p.id == id)
         .context("unknown project ID; run lift projects scan")
 }
-pub fn resolve(id: Uuid, cwd: &Path) -> Result<PathBuf> {
-    let p = saved(id)?;
-    let mut paths = vec![];
-    for c in p.checkouts {
-        if c.available
-            && Project::load(&c.path)
-                .ok()
-                .is_some_and(|p| p.id.to_string() == c.manifest_id)
-        {
-            paths.push(c.path);
-        }
+pub fn link(id: Uuid, manifest: &Path, source: &Path) -> Result<Entry> {
+    let manifest = if manifest.is_dir() {
+        manifest.join("lift.toml")
+    } else {
+        manifest.into()
     }
-    if let Some(path) = paths
+    .canonicalize()?;
+    let source = source.canonicalize()?;
+    ensure!(source.is_dir(), "choose the source checkout directory");
+    let project = Project::load(&manifest)?;
+    let mut db = store::writer(&store::db_path()?)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        canonical_id(&tx, &id.to_string())? == canonical_id(&tx, &project.id.to_string())?,
+        "manifest belongs to another project"
+    );
+    save(&tx, &manifest, &project)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS checkout_links(manifest TEXT NOT NULL,project TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(manifest,source));")?;
+    tx.execute("INSERT INTO checkout_links(manifest,project,source) VALUES(?1,?2,?3) ON CONFLICT(manifest,source) DO UPDATE SET project=excluded.project",
+        params![path_text(&manifest)?,project.id.to_string(),path_text(&source)?])?;
+    tx.commit()?;
+    saved(id)
+}
+/// Select a linked checkout when a repository intentionally keeps lift.toml elsewhere.
+pub fn linked_source(path: &Path) -> Result<Option<Checkout>> {
+    let path = path.canonicalize()?;
+    let db = store::reader(&store::db_path()?)?;
+    if !has_links(&db)? {
+        return Ok(None);
+    }
+    let mut candidates: Vec<_> = entries(&db)?
+        .into_iter()
+        .flat_map(|p| p.checkouts)
+        .filter(|c| c.available && c.source.is_some() && path.starts_with(c.root()))
+        .collect();
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.root().components().count()));
+    ensure!(
+        candidates.len() < 2 || candidates[0].root() != candidates[1].root(),
+        "several manifests are linked here; pass the manifest with --project"
+    );
+    Ok(candidates.into_iter().next())
+}
+
+/// An explicitly selected external manifest may have a saved source checkout.
+pub fn source_for_manifest(manifest: &Path, cwd: &Path) -> Result<Option<PathBuf>> {
+    let db = store::reader(&store::db_path()?)?;
+    if !has_links(&db)? {
+        return Ok(None);
+    }
+    let mut q = db.prepare(
+        "SELECT source FROM checkout_links WHERE manifest=?1 AND project=?2 ORDER BY source",
+    )?;
+    let id = Project::load(manifest)?.id.to_string();
+    let sources: Vec<PathBuf> = q
+        .query_map(params![path_text(manifest)?, id], |r| r.get::<_, String>(0))?
+        .map(|path| path.map(PathBuf::from))
+        .collect::<rusqlite::Result<_>>()?;
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let online: Vec<_> = sources.into_iter().filter(|p| p.is_dir()).collect();
+    if let Some(p) = online
         .iter()
-        .filter(|p| cwd.starts_with(p.parent().unwrap()))
+        .filter(|p| cwd.starts_with(p))
         .max_by_key(|p| p.components().count())
     {
-        return Ok(path.clone());
+        return Ok(Some(p.to_path_buf()));
+    }
+    ensure!(
+        !online.is_empty(),
+        "linked checkout is unavailable; use --checkout PATH"
+    );
+    ensure!(
+        online.len() == 1,
+        "multiple checkouts use this manifest; choose one with --checkout PATH"
+    );
+    Ok(online.into_iter().next())
+}
+pub fn resolve_checkout(id: Uuid, cwd: &Path) -> Result<Checkout> {
+    let paths: Vec<_> = saved(id)?
+        .checkouts
+        .into_iter()
+        .filter(|c| {
+            c.available && Project::load(&c.path).is_ok_and(|p| p.id.to_string() == c.manifest_id)
+        })
+        .collect();
+    let mut matches: Vec<_> = paths.iter().filter(|p| cwd.starts_with(p.root())).collect();
+    matches.sort_by_key(|p| std::cmp::Reverse(p.root().components().count()));
+    if let Some(best) = matches.first()
+        && matches.get(1).is_none_or(|next| next.root() != best.root())
+    {
+        return Ok((*best).clone());
     }
     ensure!(
         paths.len() <= 1,
-        "multiple checkouts for {id}; select one with --project PATH"
+        "multiple checkouts for {id}; select the manifest with --project PATH and the checkout with --checkout PATH"
     );
     paths
-        .pop()
-        .context("checkout unavailable; use lift projects locate ID PATH")
+        .into_iter()
+        .next()
+        .context("checkout unavailable; use lift projects locate or lift projects link")
+}
+pub fn resolve(id: Uuid, cwd: &Path) -> Result<PathBuf> {
+    Ok(resolve_checkout(id, cwd)?.path)
 }
 
 #[derive(Serialize)]

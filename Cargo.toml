@@ -2,19 +2,25 @@
 name = "lift"
 version = "0.1.0"
 edition = "2024"
-description = "Build and check local iOS release archives"
+description = "Build iOS releases on your Mac and deliver verified archives to TestFlight"
+license = "MIT"
+repository = "https://github.com/theiskaa/lift"
+readme = "README.md"
 publish = false
 
 [dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["net","rt-multi-thread","time","sync"] }
+tokio-stream = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive","wrap_help"] }
 console = "0.16"
-crossterm = "0.29"
 dotenvy = "0.15"
 libc = "0.2"
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 plist = "1"
-ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 roxmltree = "0.21"
 rusqlite = "0.37"
 serde = { version = "1", features = ["derive"] }

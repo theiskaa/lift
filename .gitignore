@@ -1,3 +1,13 @@
 /target/
 *.profraw
 .DS_Store
+
+# Local release inputs and build products
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.mobileprovision
+*.ipa
+*.xcarchive/

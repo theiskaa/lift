@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" data-theme="{{theme}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" id="dark-chrome" media="{{dark_media}}" content="#191b19">
+  <meta name="theme-color" content="#f2f2f0">
+  <title>Lift</title>
+  <link rel="stylesheet" href="/lift.css">
+  <link rel="stylesheet" id="dark-palette" href="/dark.css" media="{{dark_media}}">
+  <script src="/lift.js" defer></script>
+</head>
+<body>
+  <a href="#main" class="skip">Skip to workspace</a>
+  <div class="frame">
+    <header class="bar">
+      <span class="brand"><i aria-hidden="true"></i>Lift</span>
+      <button class="picker" data-action="picker" aria-haspopup="dialog" aria-controls="picker-menu" aria-expanded="false" hidden></button>
+      <div class="bar-end">
+        <span class="live-dot"><span>Local</span></span>
+        <label class="appearance">
+          <span class="sr">Appearance</span>
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 2a6 6 0 0 1 0 12Z" fill="currentColor"/></svg>
+          <select id="appearance" title="Dashboard appearance">
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+        <button class="link" data-action="library">Library</button>
+        <button class="link" data-action="close">Close</button>
+      </div>
+    </header>
+    <main id="main" tabindex="-1"><p class="loading">Opening project library…</p></main>
+  </div>
+  <dialog id="picker-menu" class="menu" aria-label="Switch project"></dialog>
+  <dialog id="sheet" aria-labelledby="sheet-title"></dialog>
+  <div class="sr" aria-live="polite" aria-atomic="true" id="announcement"></div>
+  <div id="notice"></div>
+</body>
+</html>

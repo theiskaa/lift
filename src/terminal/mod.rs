@@ -124,22 +124,30 @@ impl<'a> Screen<'a> {
             && env::var_os("TERM").is_none_or(|v| v != "dumb");
         Self { out, cols, color }
     }
+    fn id(&mut self, id: &str) -> io::Result<()> {
+        writeln!(self.out, "{id}")
+    }
+    pub fn margin(&mut self, text: &str, tone: Tone) -> io::Result<()> {
+        for line in wrap(text, self.cols) {
+            writeln!(self.out, "{}", tone.paint(&line, self.color))?;
+        }
+        Ok(())
+    }
     pub fn gap(&mut self) -> io::Result<()> {
         writeln!(self.out)
     }
     pub fn heading(&mut self, title: &str, note: &str) -> io::Result<()> {
-        self.gap()?;
         let title = clean(title);
         let note = clean(note);
-        if note.is_empty() || width(&title) + width(&note) + 4 > self.cols {
-            self.line(&title, Tone::Strong)?;
+        if note.is_empty() || width(&title) + width(&note) + 2 > self.cols {
+            self.margin(&title, Tone::Strong)?;
             if !note.is_empty() {
-                self.line(&note, Tone::Muted)?;
+                self.margin(&note, Tone::Muted)?;
             }
         } else {
             writeln!(
                 self.out,
-                "  {}  {}",
+                "{}  {}",
                 Tone::Strong.paint(&title, self.color),
                 Tone::Muted.paint(&note, self.color)
             )?;
@@ -154,10 +162,22 @@ impl<'a> Screen<'a> {
     }
     pub fn section(&mut self, name: &str) -> io::Result<()> {
         self.gap()?;
-        self.line(name, Tone::Strong)
+        self.margin(&format!("{}:", clean(name)), Tone::Strong)
     }
     pub fn field(&mut self, key: &str, value: &str, tone: Tone) -> io::Result<()> {
-        self.pair(key, value, tone, 10, Tone::Muted)
+        let label = format!("{}:", clean(key));
+        let value = clean(value);
+        if width(&label) + 1 + width(&value) <= self.cols {
+            writeln!(
+                self.out,
+                "{} {}",
+                Tone::Muted.paint(&label, self.color),
+                tone.paint(&value, self.color)
+            )
+        } else {
+            self.margin(&label, Tone::Muted)?;
+            self.line(&value, tone)
+        }
     }
     fn pair(
         &mut self,
@@ -200,7 +220,7 @@ impl<'a> Screen<'a> {
             return Ok(());
         }
         let gap = 2;
-        let budget = self.cols.saturating_sub(2 + gap * (N - 1));
+        let budget = self.cols.saturating_sub(gap * (N - 1));
         let mut sizes = headers.map(|(label, _)| width(label));
         for row in rows {
             for (i, c) in row.iter().enumerate() {
@@ -237,10 +257,6 @@ impl<'a> Screen<'a> {
         }
         let names = headers.map(|(label, _)| Cell::new(label.to_uppercase(), Tone::Muted));
         self.row(&names, &sizes)?;
-        self.line(
-            &"─".repeat(sizes.iter().sum::<usize>() + gap * (N - 1)),
-            Tone::Muted,
-        )?;
         for row in rows {
             self.row(row, &sizes)?;
         }
@@ -250,7 +266,6 @@ impl<'a> Screen<'a> {
         let lines: [Vec<String>; N] = std::array::from_fn(|i| wrap(&row[i].text, sizes[i]));
         let height = lines.iter().map(Vec::len).max().unwrap_or(0);
         for y in 0..height {
-            write!(self.out, "  ")?;
             let last = lines
                 .iter()
                 .rposition(|l| l.get(y).is_some_and(|s| !s.is_empty()))
@@ -273,48 +288,76 @@ impl<'a> Screen<'a> {
 }
 
 pub fn root_help(screen: &mut Screen<'_>, command: &clap::Command) -> io::Result<()> {
-    screen.heading("lift", env!("CARGO_PKG_VERSION"))?;
-    screen.line("Build and inspect iOS releases on this Mac.", Tone::Plain)?;
-    screen.line(
-        "lift                      Open the terminal workspace.",
-        Tone::Accent,
-    )?;
-    screen.line(
-        "lift help [command]       Show commands and options.",
-        Tone::Plain,
-    )?;
-    screen.line("lift <command> [options]", Tone::Accent)?;
-    for (section, names) in [
-        ("Workspace", &["tui", "projects", "runs"][..]),
-        ("Setup", &["init", "import", "doctor"][..]),
+    screen.margin(&command.get_about().unwrap().to_string(), Tone::Plain)?;
+    screen.gap()?;
+    screen.margin("Usage:", Tone::Strong)?;
+    screen.line("lift [command] [flags]", Tone::Plain)?;
+    screen.gap()?;
+    screen.margin("First build:", Tone::Strong)?;
+    for (example, purpose) in [
+        ("lift ui", "Choose a project folder in your browser."),
         (
-            "Releases",
-            &["testflight", "status", "cancel", "inspect", "verify"][..],
+            "lift build --dry-run",
+            "Preview the steps in a configured app folder.",
+        ),
+        ("lift build", "Start the local build when you are ready."),
+    ] {
+        screen.pair(example, purpose, Tone::Plain, 20, Tone::Accent)?;
+    }
+    for (section, names) in [
+        (
+            "Common commands:",
+            &["ls", "ui", "close", "build", "testflight"][..],
+        ),
+        ("Resources:", &["project", "run", "delivery"][..]),
+        ("Project setup:", &["init", "import", "doctor"][..]),
+        (
+            "Release commands:",
+            &[
+                "inspect", "verify", "appstore", "tag", "status", "logs", "cancel",
+            ][..],
+        ),
+        (
+            "Other:",
+            &["projects", "runs", "skill", "help", "version"][..],
         ),
     ] {
-        screen.section(section)?;
+        screen.gap()?;
+        screen.margin(section, Tone::Strong)?;
+        let label = |name: &str| {
+            let mut labels = vec![name.to_owned()];
+            if let Some(sub) = command.find_subcommand(name) {
+                labels.extend(sub.get_visible_aliases().map(str::to_owned));
+            }
+            labels.join(", ")
+        };
+        let longest = names
+            .iter()
+            .map(|name| width(&label(name)))
+            .max()
+            .unwrap_or(0);
         for name in names {
-            let sub = command
+            let about = command
                 .find_subcommand(name)
-                .expect("registered CLI command");
-            screen.pair(
-                name,
-                &sub.get_about().unwrap().to_string(),
-                Tone::Plain,
-                13,
-                Tone::Accent,
-            )?;
+                .and_then(|sub| sub.get_about())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "Show help for a command.".into());
+            screen.pair(&label(name), &about, Tone::Plain, longest, Tone::Accent)?;
         }
     }
-    screen.section("Options")?;
+    screen.gap()?;
+    screen.margin("Options:", Tone::Strong)?;
     for (flag, detail) in [
-        ("--project", "Select a checkout path or project ID."),
-        ("--json", "Emit machine-readable JSON."),
+        (
+            "--project PATH_OR_ID",
+            "Select a checkout or saved project.",
+        ),
+        ("--json", "Emit JSON. Piped output defaults to JSON."),
         ("--human", "Keep the terminal layout in a pipe."),
-        ("-h, --help", "Show help for any command."),
-        ("-V, --version", "Show the installed version."),
+        ("-h, --help", "Show help for a command."),
+        ("-V, --version", "Print the installed version."),
     ] {
-        screen.pair(flag, detail, Tone::Plain, 13, Tone::Accent)?;
+        screen.pair(flag, detail, Tone::Plain, 20, Tone::Accent)?;
     }
     Ok(())
 }

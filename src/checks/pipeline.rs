@@ -1,4 +1,4 @@
-use super::{Worker, capture, seal, state, success};
+use super::{Worker, seal, state};
 use crate::{
     archive,
     project::{Build, NumberPolicy, Project, Release},
@@ -96,7 +96,7 @@ fn command(
     Ok(cmd)
 }
 fn git(w: &Worker, root: &Path, args: &[&str]) -> Result<String> {
-    capture(w.command(root, "git").args(args), "git")
+    w.capture(w.command(root, "git").args(args), "git")
 }
 fn clean(w: &Worker, root: &Path, commit: &str) -> Result<()> {
     ensure!(
@@ -162,7 +162,7 @@ fn settings(
     b: &Build,
     p: &Project,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
-    let output = capture(
+    let output = w.capture(
         xcode(w, root, b)?.args(["-showBuildSettings", "-json"]),
         "read Xcode Release settings",
     )?;
@@ -263,14 +263,14 @@ fn verify_bundles(
         os_version(target)? == os_version(app_os)?,
         "app minimum OS differs from Xcode deployment target"
     );
-    success(
+    w.success(
         w.command(working, "/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict"])
             .arg(&report.app.path),
         "verify archive signature",
     )?;
     for bundle in std::iter::once(&report.app).chain(&report.extensions) {
-        let signed = capture(
+        let signed = w.capture(
             w.command(working, "/usr/bin/codesign")
                 .args(["-d", "--entitlements", "-", "--xml"])
                 .arg(&bundle.path),
@@ -301,7 +301,7 @@ fn verify_bundles(
                 .context("missing bundle minimum OS")?,
         )?;
         for arch in bundle.symbol_uuids.keys() {
-            let output = capture(
+            let output = w.capture(
                 w.command(working, "/usr/bin/xcrun")
                     .args(["vtool", "-arch", arch, "-show-build"])
                     .arg(bundle.path.join(&bundle.executable)),
@@ -390,11 +390,11 @@ fn prepare_flutter(
         let file = scratch.join("defines.json");
         fs::write(&file, serde_json::to_vec(&defines)?)?;
         flutter.arg("--dart-define-from-file").arg(&file);
-        let result = success(&mut flutter, "prepare Flutter Release settings");
+        let result = w.success(&mut flutter, "prepare Flutter Release settings");
         fs::remove_file(file)?;
         result?;
     } else {
-        success(&mut flutter, "prepare Flutter Release settings")?;
+        w.success(&mut flutter, "prepare Flutter Release settings")?;
     }
     Ok(())
 }
@@ -430,13 +430,13 @@ pub(super) fn run(w: &Worker, p: &Project, config: &str) -> Result<String> {
         serde_json::to_vec_pretty(&source_inputs)?,
     )?;
     let values = inputs(w, release)?;
-    let toolchain = capture(
+    let toolchain = w.capture(
         w.command(root, "xcodebuild").arg("-version"),
         "xcodebuild -version",
     )?;
     w.event("preflight", &toolchain.replace('\n', " · "))?;
     let version = if b.flutter {
-        let flutter = capture(
+        let flutter = w.capture(
             w.command(root, "flutter").args(["--version", "--machine"]),
             "read Flutter version",
         )?;
@@ -486,7 +486,7 @@ pub(super) fn run(w: &Worker, p: &Project, config: &str) -> Result<String> {
                     latest.env(key, val);
                 }
             }
-            let raw = capture(&mut latest, "latest build lookup")?;
+            let raw = w.capture(&mut latest, "latest build lookup")?;
             ensure!(
                 !raw.is_empty() && raw.bytes().all(|c| c.is_ascii_digit()),
                 "latest build lookup must return one nonnegative integer"
@@ -518,19 +518,19 @@ pub(super) fn run(w: &Worker, p: &Project, config: &str) -> Result<String> {
         for name in &b.dart_defines {
             value(&values, name)?;
         }
-        success(
+        w.success(
             w.command(root, "git")
                 .args(["clone", "--quiet", "--no-checkout", "--local"])
                 .arg(root)
                 .arg(&flutter_root),
             "create private Flutter checkout",
         )?;
-        success(
+        w.success(
             w.command(&flutter_root, "git")
                 .args(["checkout", "--quiet", "--detach", &commit]),
             "checkout selected commit",
         )?;
-        success(
+        w.success(
             w.command(&flutter_root, "flutter").args(["pub", "get"]),
             "resolve Flutter packages",
         )?;
@@ -540,7 +540,7 @@ pub(super) fn run(w: &Worker, p: &Project, config: &str) -> Result<String> {
         root
     };
     w.event("gate", "Running project checks")?;
-    success(
+    w.success(
         &mut command(w, working, &release.gate, &values, &[])?,
         "project gate",
     )?;
@@ -548,7 +548,7 @@ pub(super) fn run(w: &Worker, p: &Project, config: &str) -> Result<String> {
     clean(w, root, &commit)?;
     w.event("prepare", "Preparing release inputs")?;
     for args in &release.prepare {
-        success(
+        w.success(
             &mut command(w, working, args, &values, &[])?,
             "project preparation",
         )?;
@@ -565,7 +565,7 @@ pub(super) fn run(w: &Worker, p: &Project, config: &str) -> Result<String> {
     }
     provision(&mut xcode, b, &values)?;
     w.event("archive", "Archiving for iOS")?;
-    success(&mut xcode, "xcodebuild archive")?;
+    w.success(&mut xcode, "xcodebuild archive")?;
     clean(w, working, &commit)?;
     clean(w, root, &commit)?;
     w.event(
@@ -596,7 +596,9 @@ pub(super) fn run(w: &Worker, p: &Project, config: &str) -> Result<String> {
                     .and_then(|v| v.as_str())
                     .unwrap_or(""),
             );
+        let began = std::time::Instant::now();
         let result = hook.status().context("start project archive checks")?;
+        w.tool_event("project archive checks", result, began)?;
         if !result.success() {
             let warning = result
                 .code()

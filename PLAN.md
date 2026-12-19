@@ -1,19 +1,19 @@
 # Lift
 
-Lift builds and checks iOS release archives on a Mac. The CLI and TUI share a run history and control the same detached worker. This plan tracks the remaining work to ship checked archives to Apple and control runs from a local web dashboard. The [dashboard prototype](design/index.html) uses sample data and runs directly in a browser.
+Lift builds, verifies and delivers iOS releases from a local Mac. The CLI and embedded dashboard use the same library and run history. The sections below the status table describe the original design and acceptance criteria.
 
 ## Implementation status
 
-| Milestone | Working today | Remaining |
+| Milestone | Implemented | Acceptance |
 |---|---|---|
-| 1 · Inspect and inventory | Archive inspection, SQLite history, idempotent receipt imports, project and run listings | |
-| 2 · Check a release | Detached native and Flutter checks, persistent phase events, sealed archives, verification and recovery. Local acceptance recorded Echo build 2378 and OpenTranscribe build 37 as checked. | A portable tracked gate for a fresh Echo checkout remains an app-level decision. |
-| 3 · Find and migrate | Saved folders, scan on launch or request, nested manifests, worktree grouping, locate and explicit merge, init/doctor, Codemagic preview/apply and three-way configuration merge | Continuous filesystem watching |
-| 4 · Control runs | CLI and Ratatui workspace share checks and receipts. Launch, inspect events, detach, reconnect, request cancellation and verify a seal. The TUI also previews discovered Codemagic workflows. | Rust-hosted localhost dashboard, open/focus/close lifecycle, web event replay, and browsable sanitized step logs. The HTML design uses sample data. |
-| 5 · Deliver TestFlight | Historical upload receipts can be inspected. | IPA export and validation, upload from a checked archive, receipt reconciliation and Apple processing state |
-| 6 · Promote and distribute | Install from the source checkout with Cargo. | App Store promotion, release packaging, public binaries/Homebrew and clean-Mac acceptance |
+| Inspect and inventory | Archive, extension and dSYM inspection, transactional SQLite history, receipt imports and project/run lists | Local archived Echo and OpenTranscribe builds inspected |
+| Check a release | Detached native and Flutter checks, phase logs, cancellation, sealed archives, repeatable verification and worker recovery | Local acceptance recorded Echo 2378 and OpenTranscribe 37 as checked. A fresh Echo clone provisioned the [maintainer gate](examples/echo/README.md). Its first run failed one resize test. The isolated test and a second complete, unmodified gate run passed. |
+| Find and migrate | Saved roots, automatic discovery, linked external checkouts, locate and merge, init/doctor, Codemagic import and three-way merge | Native filesystem watcher plus CLI and browser import fixtures |
+| Control runs | Installed CLI, localhost dashboard in the default browser, event replay, close and reconnect | Isolated end-to-end fixtures and local UI tests |
+| Deliver TestFlight | Verified IPA export, validation, durable upload intent, receipt recovery, processing lookup, tester groups and localized notes | Fixture uploads and lost-response tests. Live delivery to each app still needs a release decision. |
+| Promote and distribute | App Review preview/submission for an existing version, tagging and optional GitHub drafts, universal Mac packaging and pinned Homebrew formula | Mock Apple and GitHub transactions. Isolated Homebrew installed the packaged executable and ran its formula test on Apple silicon. Intel execution, public distribution and live App Review remain release acceptance steps. |
 
-Lift’s release version stays at `0.1.0`. Git commits distinguish revisions.
+Lift stays at `0.1.0`. A package digest identifies its bytes.
 
 ## Where to start
 
@@ -23,8 +23,8 @@ The first merge is complete when a reopened process can identify both app bundle
 
 ## From install to first check
 
-- Ship a prebuilt macOS binary through a Homebrew tap and a downloadable release. Publish the supported Mac architectures and test installation outside the developer checkout. A public install from the current private repo requires a public artifact channel. The Rust binary embeds the HTML, CSS and JavaScript and uses the system webview. Users install one executable.
-- Bare `lift` and `lift tui` open the terminal workspace, including over SSH. Outside an interactive session bare `lift` prints help. `lift help` and `lift --help` always print the command reference. The planned `lift ui` opens or focuses the local dashboard. A direct release command stays in the terminal. A window opens on demand.
+- Ship a prebuilt macOS binary through a Homebrew tap and a downloadable release. Publish the supported Mac architectures and test installation outside the developer checkout. A public install from the current private repo requires a public artifact channel. The Rust binary embeds the HTML, CSS and JavaScript for the user’s browser. Users install one executable.
+- Bare `lift` prints the command reference. `lift help` and `lift --help` always print the command reference. `lift ui` opens the local dashboard in the default browser. A direct release command stays in the terminal. A window opens on demand.
 - Choose a projects folder once. Show saved projects immediately. Discover manifests in the background. A fresh repo can run `lift init` to confirm a detected scheme and write its own manifest. A Codemagic repo can preview an import instead.
 - `lift doctor` checks the selected app’s gate, manifest, tools, build-number source, signing profile and declared local inputs. Report what is missing, which phase needs it, and how to supply it. Echo’s gate is gitignored today. Either provide a tracked gate with equivalent checks or configure the maintainers’ local copy. A fresh clone reports the missing dependency. OpenTranscribe already tracks its gate and dependency fetcher.
 
@@ -84,53 +84,25 @@ A full `lift testflight` follows all phases. `--from RUN` continues the checked 
 
 ## Rust implementation and process lifetime
 
-Start with one Cargo package, a library and the `lift` binary. Group the library modules around project configuration and discovery, imports, release state, artifacts, Apple tools, and worker control. Keep CLI, TUI and web rendering at the edges. Use a typed command/query layer over the library. Keep Git, Xcode, Flutter, Apple and the clock behind narrow interfaces so failure tests can drive the real transition logic.
+Start with one Cargo package, a library and the `lift` binary. Group the library modules around project configuration and discovery, imports, release state, artifacts, Apple tools, and worker control. Keep CLI and web rendering at the edges. Use a typed command/query layer over the library. Keep Git, Xcode, Flutter, Apple and the clock behind narrow interfaces so failure tests can drive the real transition logic.
 
 Every frontend uses the same operations to start, continue, cancel, query and subscribe. A start request carries an idempotency key. Claim the run and request in a transaction. A detached worker with a verifiable process identity owns its child process group and per-run lease. Keep durable event sequence numbers and a heartbeat. If the worker disappears, reconcile the checkpoint before claiming or restarting it. A user can cancel the local process group. During delivery, resolve what happened at Apple before reporting a definitive outcome.
 
-The dashboard host binds an ephemeral loopback port and opens or focuses one system webview. Serve embedded assets, use an unguessable session capability and validate the origin of mutating requests. Stream sanitized events with SSE, and reconnect using the last event sequence. Closing the last dashboard window or calling `lift close` stops its HTTP listener. A TUI exit or CLI follow interruption detaches the viewer. These actions leave independent workers, run history and receipts available. A later frontend can open SQLite and reattach. The project scan and file watcher can stop while the UI is closed.
+The dashboard host binds an ephemeral loopback port and opens its URL in the default browser. Serve embedded assets, use an unguessable session capability and validate the origin of mutating requests. Stream sanitized events with SSE, and reconnect using the last event sequence. Choosing **Close dashboard** on the page or calling `lift close` stops its HTTP listener. Interrupting a CLI follower detaches the viewer. These actions leave independent workers, run history and receipts available. A later frontend can open SQLite and reattach. The project scan and file watcher can stop while the UI is closed.
 
-## Commands and TUI
+## Commands
 
 | Intent | Command |
 |---|---|
-| Open, focus, close views | `lift`, `lift ui`, `lift tui`, `lift close` |
+| Help, open dashboard, close server | `lift`, `lift ui`, `lift close` |
 | Configure and diagnose | `lift init`, `lift doctor`, global `--project PATH\|ID` |
 | Organize | `lift projects`, `lift projects add ROOT`, `lift projects scan`, `lift projects locate ID PATH`, `lift projects merge OLD --into ID [--apply]` |
 | Import | `lift import codemagic --workflow NAME [--ref REF] [--apply]`, `lift import history FILE [--apply]` |
 | Inspect and check | `lift inspect ARCHIVE`, `lift testflight --check` |
-| Ship | `lift testflight`, `lift testflight --from RUN`. Long operations accept `--detach`. Later, `lift appstore --from RUN`. |
+| Ship | `lift testflight`, `lift testflight --from RUN`. Long operations accept `--detach`. For App Review use `lift appstore --from RUN --version V --metadata existing --release manual [--submit]`. |
 | Observe and control | `lift runs`, `lift status RUN [--follow]`, `lift logs RUN [--step STEP] [--follow]`, `lift cancel RUN` |
 
 Resolve an explicit checkout first, then the closest ancestor manifest. Outside a project, show the library for global commands or name the selection a release command needs. Follow Atlas’s explicit help and JSON conventions. One result yields one JSON value. Following a stream yields NDJSON with a sequence and final status. Keep diagnostics on stderr, prompts out of noninteractive commands, and distinguish invalid invocation from operation failure through exit codes.
-
-The TUI uses a project shelf. Enter on a project opens its runs, Enter on a run opens its steps, and Enter on a step opens the relevant log. Wide terminals show adjacent panes. Narrow ones preserve the current selection and use one pane. The contextual footer and help derive their actions from the same availability rules as the dashboard.
-
-| Key | Action |
-|---|---|
-| ↑/↓ or j/k, Enter, Esc | Move selection, inspect it, return |
-| /, ?, q | Filter the list, show keys, close the TUI |
-| a, i | Add a folder, preview an import |
-| c, s, x | Check the project, review a checked build for shipping, cancel the selected active run |
-
-A wide TUI can show all three selections together. Here the selected row is a failed step in the design’s sample OpenTranscribe run. Enter expands its log.
-
-```text
-lift    Projects / OpenTranscribe / 36                             Local
-────────────────────────────────────────────────────────────────────────
- Projects            Runs                  Steps
-   Echo              › 36  Inspect failed    ✓ Preflight
- › OpenTranscribe      35  Uploaded          ✓ Gate
-                                             ✓ Archive
-                                           › × Inspect
-────────────────────────────────────────────────────────────────────────
- Inspect   Expected xyz.opentranscribe.RecorderActivity in Runner.app
-           Extension missing in archive.
-────────────────────────────────────────────────────────────────────────
- ↑↓ move     enter log     esc back     / filter     ? keys     q close
-```
-
-Atlas’s CLI and monitor dispatch are the reference for command discovery and programmatic output. Its current bare terminal command prints help. Lift opens its TUI in an interactive terminal. The planned dashboard has its own explicit command. Hedos is the reference for shelf navigation, keyboard hints and state color.
 
 ## Codemagic and legacy migration
 
@@ -145,11 +117,11 @@ Atlas’s CLI and monitor dispatch are the reference for command discovery and p
 
 ![Lift dashboard showing a checked Echo build, its stage durations and the selected archive log](design/dashboard.png)
 
-Open [the interactive design](design/index.html). Select a project on the left, then a timeline step to see its output. Bar position shows when a step started and its width shows its duration. Each row also names the step, state and elapsed time. Historical receipts open a compact record appropriate to the data they contain. The primary action depends on the selected run. A checked archive offers shipping, a running build offers cancel, and an imported receipt offers inspection. Repeating a command from the TUI or CLI uses the same state transitions.
+Open [the interactive design](design/index.html). Select a project on the left, then a timeline step to see its output. Bar position shows when a step started and its width shows its duration. Each row also names the step, state and elapsed time. Historical receipts open a compact record appropriate to the data they contain. The primary action depends on the selected run. A checked archive offers shipping, a running build offers cancel, and an imported receipt offers inspection. Repeating a command from the dashboard or CLI uses the same state transitions.
 
 The palette comes from Hedos’s near-black surface, warm grey text and brighter selection. Olive, amber and red carry state alongside text or glyphs. Keep log content selectable, focus visible, and controls accessible by keyboard. Collapse the side-by-side timeline and output into a single column on narrow windows. An empty library opens with a Choose folder action. A folder with a Codemagic config offers an import preview. A failed run opens at the failing step. An uncertain delivery shows its pending reconciliation, the artifact identity and the last known receipt.
 
-The prototype uses tab-local browser state, accelerated timing, and two illustrative Lift runs alongside summaries of the three real uploads. It exercises project selection, step output, check, cancellation, shipping a checked run, a migration preview, folder entry and dashboard reconnect. Native folder selection, real filesystem discovery, Apple access and process control are implementation milestones.
+The prototype uses tab-local browser state, accelerated timing, and two illustrative Lift runs alongside summaries of the three real uploads. It exercises project selection, step output, check, cancellation, shipping a checked run, a migration preview, folder entry and dashboard reconnect. Run `lift ui` to use the implemented dashboard with the local library and real workers.
 
 ## Merge order and acceptance
 
@@ -160,7 +132,7 @@ Keep each increment usable on its own. Merge fixtures and the domain contract be
 | 1 · Inspect and inventory | Manifest, per-user store, historical imports, read-only archive inspection, `runs` | Both historical formats load idempotently. Inspect Echo 2377 and OpenTranscribe 35. Disposable fixtures with a missing widget, version mismatch or wrong dSYM fail. |
 | 2 · Check a release | Worker lifecycle, events, native and Flutter preparation, sealed archive and `--check` | Both real apps complete their existing checks. Missing Echo hook is actionable. Source drift, concurrent numbering, shallow commit counts and sensitive failure logs are covered. |
 | 3 · Find and migrate projects | Discovery, project library, init/doctor, Codemagic preview/apply and config merge | Fresh setup, unplugged root, missing project, nested manifests, worktrees and duplicate IDs behave as specified. Historical YAML imports the right workflow. Reimports retain user edits. |
-| 4 · Control runs | Atlas-style CLI, Ratatui TUI, embedded dashboard/webview, event replay | Start in TUI, follow in CLI, close/reopen dashboard mid-archive. All show the same run and sequence. Cancellation is explicit. The loopback listener exits when requested. These interfaces can develop in parallel after merge 2 using recorded event fixtures. |
+| 4 · Control runs | Atlas-style CLI, browser dashboard, event replay | Start in the dashboard, follow in the CLI, close/reopen dashboard mid-archive. All show the same run and sequence. Cancellation is explicit. The loopback listener exits when requested. These interfaces can develop in parallel after merge 2 using recorded event fixtures. |
 | 5 · Deliver TestFlight | Export, IPA verification, validation, idempotent continuation, receipt reconciliation | Simulate lost replies and a worker crash at each irreversible boundary. Double ship requests yield one upload attempt. Then verify one planned TestFlight build per app and its remote outcome. |
 | 6 · Promote and distribute | App Store review, optional release notes/tagging, packaged public install | Promote the verified processed build, observe App Review status and retain history on a metadata failure. Fresh supported Macs install without a Rust toolchain. Setup diagnoses missing Xcode/Flutter/profiles. |
 
@@ -171,4 +143,4 @@ Start packaging a development build at merge 1 for clean-machine testing. Choose
 - Echo’s [release script](../porthole/internal/scripts/testflight.sh) and [clean-checkout guidance](../porthole/AGENTS.md).
 - OpenTranscribe’s [release script](../opentranscribe/internal/scripts/testflight.sh), [build-number query](../opentranscribe/internal/scripts/asc-latest-build.swift), [device check](../opentranscribe/internal/testflight-local.md), and historical `292fadd:codemagic.yaml`.
 - [Atlas CLI](../atlas/docs/cli.md) and [command dispatch](../atlas/crates/cli/src/bin/atlas/main.rs).
-- [Hedos’s shelf](../hedos/docs/shelf.md) and [palette](../hedos/cli/src/tui/palette.rs).
+- [Hedos’s shelf](../hedos/docs/shelf.md) and palette.

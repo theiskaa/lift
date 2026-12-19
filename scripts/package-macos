@@ -1,0 +1,56 @@
+#!/bin/sh
+# Build both Mac slices and a formula pinned to these exact bytes.
+set -eu
+cd "$(dirname "$0")/.."
+out="${1:-target/distribution}"
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export MACOSX_DEPLOYMENT_TARGET=13.0
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.100}"
+for arch in aarch64 x86_64; do
+    cargo build --locked --release --target "$arch-apple-darwin" --target-dir target
+done
+lipo -create target/aarch64-apple-darwin/release/lift target/x86_64-apple-darwin/release/lift -output "$work/lift"
+codesign --force --sign "${LIFT_SIGN_IDENTITY:--}" --options runtime "$work/lift"
+codesign --verify --strict --all-architectures "$work/lift"
+for arch in arm64 x86_64; do
+    lipo "$work/lift" -verify_arch "$arch"
+done
+version=$("$work/lift" --version | awk '{print $2}')
+test "$version" = 0.1.0
+cp LICENSE "$work/LICENSE"
+COPYFILE_DISABLE=1 tar czf "$work/release.tar.gz" -C "$work" lift LICENSE
+digest=$(shasum -a 256 "$work/release.tar.gz" | awk '{print $1}')
+asset="lift-$version-macos-universal-$(echo "$digest" | cut -c1-12).tar.gz"
+mv "$work/release.tar.gz" "$out/$asset"
+(cd "$out" && shasum -a 256 "$asset" > "$asset.sha256")
+sed -e "s/@VERSION@/$version/g" -e "s/@ASSET@/$asset/g" -e "s/@SHA256@/$digest/g" \
+    scripts/install.sh.in > "$out/install.sh"
+chmod 755 "$out/install.sh"
+base="${LIFT_DOWNLOAD_BASE:-https://github.com/theiskaa/lift/releases/download/v$version}"
+cat > "$out/lift.rb" <<FORMULA
+class Lift < Formula
+  desc "Check and deliver iOS releases from your Mac"
+  homepage "https://github.com/theiskaa/lift"
+  url "$base/$asset"
+  version "$version"
+  sha256 "$digest"
+  depends_on macos: :ventura
+
+  def install
+    bin.install "lift"
+    prefix.install "LICENSE"
+  end
+
+  def caveats
+    "To register the agent skill for Codex and Claude Code, run: lift skill install"
+  end
+
+  test do
+    assert_equal "lift $version", shell_output("#{bin}/lift --version").strip
+  end
+end
+FORMULA
+echo "$out/$asset"

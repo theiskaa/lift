@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Install the packaged artifact into a disposable Homebrew prefix using a local archive."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+def run(args, **kwargs):
+    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
+
+def output(args, **kwargs):
+    return run(args, stdout=subprocess.PIPE, text=True, **kwargs).stdout.strip()
+
+def test(out, scratch):
+    formula = (out / "lift.rb").read_text()
+    url = re.search(r'^  url "([^"]+)"$', formula, re.MULTILINE).group(1)
+    asset = out / url.rsplit("/", 1)[1]
+    digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+    if f'sha256 "{digest}"' not in formula:
+        raise ValueError("archive digest differs from formula")
+    run(["/usr/bin/shasum", "-a", "256", "-c", asset.name + ".sha256"], cwd=out)
+    version = re.search(r'^  version "([^"]+)"$', formula, re.MULTILINE).group(1)
+
+    original = Path(output(["brew", "--repository"]))
+    prefix = scratch / "brew"
+    # Clone the installed manager and its bundled Ruby. Its database, taps and links
+    # all belong to this temporary prefix.
+    run(["/usr/bin/git", "clone", "--local", "--quiet", original, prefix])
+    for dependency in ("portable-ruby", "bundle"):
+        vendor = Path("Library/Homebrew/vendor") / dependency
+        if (original / vendor).is_dir():
+            shutil.copytree(original / vendor, prefix / vendor, symlinks=True, dirs_exist_ok=True)
+    brew = prefix / "bin/brew"
+    home = scratch / "home"
+    home.mkdir()
+    env = {
+        "HOME": str(home), "USER": os.environ["USER"], "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "GIT_ALLOW_PROTOCOL": "file", "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1",
+        "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_INSTALL_FROM_API": "1",
+        "HOMEBREW_NO_ENV_HINTS": "1", "HOMEBREW_CACHE": str(scratch / "cache"),
+    }
+    if Path(output([brew, "--prefix"], env=env)).resolve() != prefix.resolve():
+        raise RuntimeError("Homebrew did not select the disposable prefix")
+
+    tap = prefix / "Library/Taps/lift-test/homebrew-local"
+    (tap / "Formula").mkdir(parents=True)
+    run(["/usr/bin/git", "init", "--quiet", tap])
+    (tap / "Formula/lift.rb").write_text(formula.replace(f'url "{url}"', f'url "{asset.as_uri()}"'))
+    name = "lift-test/local/lift"
+    run([brew, "install", "--formula", name], env=env)
+    run([brew, "test", name], env=env)
+    binary = prefix / "bin/lift"
+    if not binary.resolve().is_relative_to(prefix / "Cellar/lift"):
+        raise ValueError("unexpected installation path")
+    for arch in ("arm64", "x86_64"):
+        run(["/usr/bin/lipo", binary, "-verify_arch", arch])
+        load_commands = output(["/usr/bin/otool", "-arch", arch, "-L", binary])
+        for line in load_commands.splitlines()[1:]:
+            library = line.strip().split(" (compatibility version", 1)[0]
+            if not library.startswith(("/usr/lib/", "/System/Library/")):
+                raise ValueError(f"{arch} links a non-system library: {library}")
+    run(["/usr/bin/codesign", "--verify", "--strict", "--all-architectures", binary])
+    clean = {"HOME": str(home), "PATH": str(prefix / "bin") + ":/usr/bin:/bin"}
+    host = output(["/usr/bin/uname", "-m"])
+    if output(["/usr/bin/arch", "-" + host, "lift", "--version"], env=clean) != "lift " + version:
+        raise ValueError("host slice reported the wrong version")
+    top_help = output(["lift", "--help"], env=clean)
+    if not re.search(r"^\s*tag\s+", top_help, re.MULTILINE):
+        raise ValueError("packaged CLI is missing tag")
+    flight_help = output(["lift", "testflight", "--help"], env=clean)
+    for flag in ("--check", "--from", "--dry-run", "--detach"):
+        if flag not in flight_help:
+            raise ValueError(f"packaged TestFlight command is missing {flag}")
+    run(["lift", "projects", "--json"], env=clean)
+    print(f"Homebrew installed lift {version}, {output(['/usr/bin/lipo', '-archs', binary])}; ran {host} slice.")
+
+if __name__ == "__main__":
+    distribution = Path(sys.argv[1] if len(sys.argv) > 1 else "target/distribution").resolve()
+    # The manager's sandbox grants writes to the system temp directory. A prefix
+    # under that directory cannot satisfy Homebrew's own isolation self-check.
+    with tempfile.TemporaryDirectory(prefix="lift-install-", dir=distribution.parent) as temp:
+        test(distribution, Path(temp))
